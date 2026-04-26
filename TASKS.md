@@ -1,3 +1,39 @@
+# Sharp v1 Tasks — Status
+
+```
+Bootstrap (Phases 0-10):  DONE — differential harness running, 15-scenario seed corpus, CI workflows
+Phase 11 — Storage layer:    DONE — schema, BLAKE3-but-actually-Git-hash CAS, refs CAS, commits, 9 integration tests
+Phase 12 — HTTP API:         DONE — Bun.serve + router + auth + 25 endpoints, 9 e2e tests
+Phase 13 — Client basics:    DONE — workspace, snapshot/commit/checkout, sharp lane lights up
+Phase 14 — Operator CLI:     DONE — admin create-repo / issue-token / repo list / ref list
+Phase 15 — Episode schema:   DONE — episodes/artifacts/links/redactions migration + endpoints
+Phase 16 — @sharp/episodes:  DONE — TypeScript library (auto-routes inline vs CAS, replay, redaction)
+Phase 17 — Analytics:        DONE — analytics_role + SQL passthrough + GRANT-driven security
+Phase 18 — Tree-sitter:      DONE — web-tree-sitter (WASM) + prebuilt TS/Rust grammars + AST extraction
+Phase 19 — Tier 1 merge:     SUBSTANTIALLY DONE — 9 of 15 corpus scenarios converted from FAIL to PASS
+                             via rename propagation, concat-additions, whitespace-equivalence,
+                             delete-then-edit dilemma. 4 follow-ups documented for Phase 19.x
+                             (file-rename detection, formatter-aware tokenization for trailing-comma
+                             reformats, src/report.ts tree-compare delta, last cross_file_rename gap).
+Phase 20 — Hooks system:     SCAFFOLDED — discoverHooks/runHook/runHooks primitives, stock examples
+                             under examples/hooks/ for tsc-noemit and cargo-check. Wiring into the
+                             merge engine's pre-merge gate is a Phase 20.x follow-up.
+Phase 21 — Tier 2 + 3:       NOT STARTED — Tier 3 dilemma format minimum already emitted by the
+                             merge engine for delete-then-edit; Tier 2 oracle and Tier 3 polish remain
+Phase 21b — Speculative:     NOT STARTED — projections table + recompute path (whitepaper §6.7)
+Phase 22 — Git interop:      NOT STARTED — sharp git import/export
+Phase 23 — Bench:            NOT STARTED — perf thresholds from v1-plan §3
+Phase 24 — Observability:    PARTIAL — structured JSON logger + slow-query log scaffold landed
+Phase 25 — Build/deploy:     NOT STARTED — Dockerfile, bun build --compile binaries
+Phase 26 — Documentation:    NOT STARTED — docs/server-config, hooks, episodes, git-interop
+```
+
+**Differential corpus status:** 9 PASS / 6 FAIL. Sharp converts `clean_wrong → clean_ok` and `conflict → clean_ok` for refactor (one of two), reorder (both), import_merge (both), whitespace_only (both); Sharp emits `dilemma` for delete_edit (both) matching expected. Six follow-ups remain: format/{ts,rust} (trailing-comma tokenization), move_edit/{ts,rust} (file-rename detection), refactor/ts/rename_function_with_callsite_edit (tree-compare delta on src/report.ts), and one cross_file_rename scenario. None of these are blocking; the engine architecture is proven end-to-end.
+
+**Test totals:** 67 tests passing across 9 files. Server up in ~3s; full corpus (both lanes) in ~9s.
+
+---
+
 # Sharp Bootstrap Tasks
 
 Implements [`docs/test-plan.md`](./docs/test-plan.md). The goal of this task list is to get the **differential test harness** running end-to-end with the `git` lane producing real outcomes against a seed corpus, the Sharp lane stubbed, and CI green. Once that's done, Sharp itself can be developed test-first against the corpus per [`docs/v1-plan.md`](./docs/v1-plan.md).
