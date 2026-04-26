@@ -10,6 +10,7 @@ The harness in `tests/` defines what "done" looks like: every scenario in the se
 
 - **Sharp client basics.** A working VCS surface (`init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push`) operating against a Sharp server, with a working-tree shadow under `.sharp/`.
 - **Sharp client merge checks and execution.** The three-tier merge model from whitepaper §6 — deterministic semantic merge over Tree-sitter ASTs, intrinsic structural verification that Sharp owns directly (parse + symbol resolution; _no_ shell-out to language toolchains), automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation. Toolchain-specific checks (`tsc --noEmit`, `cargo check`, lints) are layered on through a Git-style **hooks** system that users opt into; the merge engine remains decoupled.
+- **Continuous speculative merge.** Per whitepaper §6.7, every `(feature, target)` pair has an always-current `refs/sharp-merged/...` projection. Feature branches never need to be rebased on `main`; the projection absorbs the merge work continuously, and merge time is a CAS-style ref advance.
 - **Sharp server basics.** Postgres-backed content-addressed object store, refs with atomic compare-and-swap, commit creation, episode storage, semantic-representation storage, HTTP API.
 - **Sharp server analytics.** SQL-queryable development history. Hot indexes for the queries called out in v1-plan §6 (paths-touched, episode siblings, model success rates). A `sharp query <sql>` operator command that opens a read-only window onto the unified store.
 - **Git compatibility.** `sharp git import <url>` ingests an existing Git repository preserving the full DAG and byte-canonical objects; `sharp git export <branch> <url>` emits a fresh Git repository that any stock `git` client can clone, log, and check out — every commit on the exported branch is playable byte-for-byte.
@@ -416,6 +417,70 @@ Exit codes:
 - `2` — error (network, server, internal bug).
 
 `--resolve` lets a human or agent explicitly select one of the dilemma's candidates, bypassing Tier 3 escalation. The choice is recorded as a commit-metadata annotation (`"merge_resolution": { "via": "operator-override", "candidate": "candidate_1" }`) for replay/audit.
+
+### 7.6 Continuous Speculative Merge
+
+Implements the "no rebase ever" feature from whitepaper §6.7. A thin server-side layer plus client + CLI surface, built on the merge engine above.
+
+#### Storage
+
+```sql
+projections (
+  repo_id uuid not null,
+  branch_ref text not null,             -- e.g. 'refs/heads/feature/x'
+  target_ref text not null,             -- e.g. 'refs/heads/main'
+  branch_tip bytea,                     -- commit ID at last computation
+  target_tip bytea,                     -- commit ID at last computation
+  projection_commit bytea,              -- the resulting Sharp commit ID, or null on dilemma
+  status text not null check (status in ('clean','dilemma','stale','error')),
+  dilemma jsonb,                        -- the §7.4 dilemma payload, when status='dilemma'
+  computed_at timestamptz not null,
+  primary key (repo_id, branch_ref, target_ref)
+);
+```
+
+A trigger on `refs` updates marks any matching projection rows as `status='stale'`. The next read recomputes lazily.
+
+#### Compute path
+
+`recomputeProjection(repo, branch_ref, target_ref)`:
+
+1. Resolve `branch_tip = refs[branch_ref]`, `target_tip = refs[target_ref]`. If either ref is gone, drop the projection row.
+2. Find the merge base of `(branch_tip, target_tip)`.
+3. Run the full merge engine: Tier 1 → intrinsic verification → installed `pre-merge` hooks → Tier 2 oracle → Tier 3 dilemma (per §7.1–7.4).
+4. On `clean_ok`: write the resulting tree as a new Sharp commit (parents = `[target_tip, branch_tip]` so the projection composes via standard reachability). Set `projection_commit`, `status='clean'`.
+5. On `dilemma`: leave `projection_commit` null, set `status='dilemma'`, write the payload to `dilemma`.
+6. Update `branch_tip`, `target_tip`, `computed_at` atomically with the projection row.
+
+Single-flighted per `(repo, branch, target)` via a Postgres advisory lock so concurrent reads of a stale projection don't all kick off duplicate recomputes.
+
+#### API
+
+| Verb + path                                             | Purpose                                       |
+| ------------------------------------------------------- | --------------------------------------------- |
+| `POST /repos/:repo/projections`                         | Register a `(branch_ref, target_ref)` pair    |
+| `GET /repos/:repo/projections/:branch--:target`         | Read current projection (recomputes if stale) |
+| `GET /repos/:repo/projections/:branch--:target/dilemma` | Dilemma payload when status=dilemma           |
+| `DELETE /repos/:repo/projections/:branch--:target`      | Stop tracking                                 |
+| `GET /repos/:repo/projections?status=dilemma`           | All outstanding dilemma projections           |
+
+#### Client / CLI
+
+- `sharp project <branch> --target <ref>` — register a projection; prints current status.
+- `sharp project list` — show all registered projections in the workspace.
+- `sharp project preview <branch>` — print the projection commit, or the dilemma payload if blocked.
+- `sharp merge <branch>` — when a clean projection exists, merge becomes a CAS that advances `target_ref` to `projection_commit`. The merge engine does not re-run.
+- `sharp git export <branch> <target> <git-url>` — exports the projection (linear sequence of commits on top of `target_tip`), not the feature branch's actual DAG.
+
+#### Why this is not just an auto-merge loop
+
+A naive "auto-merge main into feature" loop produces merge commits on the feature branch every time main advances, polluting history and forcing force-pushes anyway. The projection is a **separate ref** (`refs/sharp-merged/<feature>--<target>`) with its own commit; the feature's tip is always exactly what its author/agent committed. Merge churn lives on the projection ref, never on the feature.
+
+#### Failure modes
+
+- **Hook flake.** A `pre-merge` hook that times out marks the projection `status='error'` (distinct from `dilemma`); the operator fixes the hook and re-reads.
+- **Cycle: feature branch advances mid-projection.** Projection's recorded `branch_tip` mismatches the current head; the result is published as stale immediately and the next read recomputes against the new tip.
+- **Recompute storm when many branches share a target and the target advances.** Recomputation is lazy (on read); only actively-read branches pay the cost.
 
 ## 8. Git Interoperability
 

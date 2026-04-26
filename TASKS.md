@@ -311,6 +311,20 @@ The decoupling layer that lets users layer toolchain checks on without coupling 
 - [ ] **21.6** **Replace the Sharp lane stub's `git merge` wrapper (Phase 13.13) with the real merge engine.** Most fixtures should now flip green; the two `delete_then_edit` scenarios should report `dilemma` as designed
 - [ ] **21.7** Differential corpus is now meaningful as a regression net for merge correctness. CI's `test-differential.yml` flips from RED to mostly GREEN
 
+## Phase 21b — Continuous Speculative Merge
+
+Implements whitepaper §6.7 — the "feature branches never need to be rebased on main" feature. Built directly on the merge engine of Phases 19–21.
+
+- [ ] **21b.1** Migration `0009__projections.sql` — the `projections` table per engineering-plan §7.6; trigger on `refs` updates to mark matching rows `status='stale'`
+- [ ] **21b.2** `apps/server/projection.ts` — `recomputeProjection(repo, branch_ref, target_ref)` runs the merge engine, writes the result, single-flighted via a Postgres advisory lock keyed on `(repo, branch, target)`
+- [ ] **21b.3** Endpoints: `POST /repos/:repo/projections`, `GET /repos/:repo/projections/:branch--:target` (auto-recompute on stale), `GET …/dilemma`, `DELETE …`, `GET /repos/:repo/projections?status=dilemma`
+- [ ] **21b.4** `sharp project <branch> --target <ref>` — register; print status. `sharp project list`. `sharp project preview <branch>` — print projection commit or dilemma
+- [ ] **21b.5** `sharp merge <branch>` — when a clean projection exists, merge is a single ref CAS advancing the target to `projection_commit`; the merge engine does not re-run. Falls back to live computation if no projection is registered for the pair
+- [ ] **21b.6** `sharp git export <branch> --target <ref> <git-url>` — exports the projection (linear sequence on top of target_tip), not the feature DAG
+- [ ] **21b.7** Vitest integration test: register a projection, advance main, observe stale → recompute → clean transition; advance main with a conflicting change, observe stale → dilemma transition; resolve by adding a commit to the feature branch, observe stale → clean
+- [ ] **21b.8** Update the differential corpus: at least one fixture demonstrates the speculative-merge primitive (a `branch_c` representing main's advance after the merge base is established) and verifies the projection stays clean
+- [ ] **21b.9** `docs/projections.md` — operational guide: registering, reading, the SQL passthrough query for outstanding dilemmas, the GitHub-PR-gating workflow
+
 ## Phase 22 — Git Interoperability
 
 - [ ] **22.1** Migration `0008__tags.sql` — extend `objects.kind` check constraint to include `'tag'` (annotated tag objects)

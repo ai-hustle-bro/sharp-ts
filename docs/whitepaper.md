@@ -350,6 +350,40 @@ The three-tier contract plus intrinsic verification plus opt-in hooks is what ma
 
 Cross-language algorithmic semantic merge — a single normalized engine spanning unrelated language families — remains out of scope for v1 (§0). Per-language semantic merge for the languages superfield uses internally (TypeScript and Rust; see `docs/test-plan.md`) is what v1 ships.
 
+### **6.7 Continuous Speculative Merge: No Rebases**
+
+A common Git workflow pain — and one Sharp's autonomous-agent target audience cannot afford — is the **rebase on main**. As `main` advances, a feature branch falls behind; eventually the developer must stop, rebase the feature on `main`'s tip, resolve any conflicts that surface, and force-push. The cost is high: history is rewritten (every commit gets a new SHA), signatures break, in-flight reviews are invalidated, parallel work blocks, and — worst for an agent harness — there is no human in the loop to drive the resolution.
+
+Sharp eliminates the workflow entirely. **A feature branch never needs to be rebased on its target.** The mechanism is a primitive Sharp calls **continuous speculative merge**: for any `(feature, target)` pair, Sharp continuously maintains a derived ref `refs/sharp-merged/<feature>--<target>` whose value is the always-up-to-date result of running the full merge model — Tier 1, intrinsic verification, hooks, Tier 2, Tier 3 — between the feature's tip and the target's tip. Whenever either side advances, the projection becomes stale and the next read recomputes it.
+
+Properties:
+
+- **Feature-branch history is never rewritten.** The feature branch's commits, SHAs, and signed-commit signatures are stable forever. The "rebased" view is a _projection_ of the merge engine's output, not a state of the feature branch.
+- **Conflicts surface continuously, not at PR-merge time.** If `main` advances in a way that creates a Tier 3 dilemma against the feature, the dilemma fires on the speculative merge ref _the moment_ the next read happens — not at the moment a developer decides to merge. The agent or operator addresses the dilemma by **adding commits to the feature branch** (or coordinating with whoever moved `main`); never by editing history.
+- **Merge time is a no-op promotion.** When the feature is ready to land, Sharp does not re-run merge logic. The speculative-merge ref _is_ the merged state. Promotion is a single CAS that advances `main` to the projection's commit. There is no "rebase, then fast-forward" two-step.
+- **Linear projection for Git export.** When Sharp exports the feature to a Git remote (e.g., a GitHub PR), the speculative-merge projection is what gets pushed: a linear sequence of commits applied on top of the target's current tip. This satisfies the GitHub "merge a clean linear PR" workflow _without_ anyone having actually rebased.
+
+The contrast with `git rebase`:
+
+| Concern                                  | `git rebase`                         | Sharp speculative merge                  |
+| ---------------------------------------- | ------------------------------------ | ---------------------------------------- |
+| Feature-branch SHAs change?              | Yes; old SHAs unrecoverable          | No                                       |
+| Signed-commit signatures preserved?      | No                                   | Yes                                      |
+| Force-push required?                     | Yes                                  | No                                       |
+| Conflict surface time                    | All at once when a developer rebases | Continuously, as `main` advances         |
+| Conflict resolution mechanism            | Edit-then-amend, often destructive   | Forward commits to the feature           |
+| Compatible with concurrent agent fan-out | No (each rebase blocks others)       | Yes (each branch has its own projection) |
+| Audit trail of resolutions               | Lost (history rewritten)             | Preserved (commits + episodes)           |
+
+Implementation outline (full mechanics in `docs/engineering-plan.md`):
+
+- Projections are computed **lazily**. Cached against the (feature_tip, target_tip) tuple; invalidated when either advances; recomputed on next read.
+- Multiple targets per feature are supported. A single feature branch can carry projections against `main`, `release/v3`, and any other long-lived branch simultaneously.
+- Outstanding dilemmas are queryable via the SQL passthrough: `SELECT * FROM projections WHERE status = 'dilemma' AND branch_ref = 'refs/heads/feature/x'` makes "main moved and our feature is now in trouble" a queryable signal rather than a discovery made at PR-merge time.
+- Project-side gates are easy: a `pre-receive` hook on the GitHub-equivalent path can require zero outstanding dilemmas on the speculative merge before a PR is opened.
+
+**Sharp deliberately does not ship a `rebase` command.** Anything that historically required `rebase` — landing a feature against an advanced `main`, producing a clean linear PR, keeping a long-lived feature current — is handled by the projection. The feature branch's actual DAG is preserved. If a use case is found that genuinely requires history rewriting (squash-and-amend before sharing externally, for example), it is layered on as an export-time projection (§7), not as a destructive operation on the source-of-truth branch.
+
 ---
 
 ## **7. Git Interoperability**
