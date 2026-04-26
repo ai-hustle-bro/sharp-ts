@@ -22,7 +22,9 @@
     "docker:build": "docker build -t sharp-server -f apps/server/Dockerfile .",
     "pg:up": "docker compose up -d postgres",
     "pg:down": "docker compose down",
-    "pg:logs": "docker compose logs -f postgres"
+    "pg:logs": "docker compose logs -f postgres",
+    "bench": "bun apps/server/bench/run.ts",
+    "bench:json": "bun apps/server/bench/run.ts --json bench-report.json"
   },
   "devDependencies": {
     "@types/bun": "^1.1.0",
