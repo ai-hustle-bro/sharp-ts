@@ -138,7 +138,16 @@ export async function runSharpLane(
     const baseFiles = await readTreeFromDisk(scenario.basePath);
     const aFiles = await readTreeFromDisk(scenario.branchAPath);
     const bFiles = await readTreeFromDisk(scenario.branchBPath);
-    const tier1 = await tier1Merge(setOf(baseFiles), setOf(aFiles), setOf(bFiles));
+
+    // Load oracle branches (branch_c/, branch_d/, …) for Tier 2 oracle
+    // scoring when Tier 1 produces multiple candidates (whitepaper §6.4).
+    const oracleFileSets = await Promise.all(
+      scenario.oracleBranchPaths.map(async (p) => setOf(await readTreeFromDisk(p))),
+    );
+
+    const tier1 = await tier1Merge(setOf(baseFiles), setOf(aFiles), setOf(bFiles), {
+      oracleBranches: oracleFileSets,
+    });
 
     if (tier1.outcome === 'dilemma') {
       return {

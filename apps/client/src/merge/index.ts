@@ -470,11 +470,45 @@ async function materializeCandidateTree(dest: string, files: Map<string, string>
   }
 }
 
+/**
+ * Score a candidate merged FileSet against a set of oracle branches.
+ *
+ * Per whitepaper §6.4 and engineering-plan §7.3: for each oracle branch,
+ * simulate a 3-way merge of (base, candidate, oracle) and count how many
+ * paths would be `both_different` and un-resolvable (i.e., neither side is
+ * a pure-addition nor whitespace-equivalent reformat). A lower score means
+ * the candidate is more compatible with the downstream oracle branches.
+ *
+ * This is intentionally lightweight — the full Tier 1 pipeline is not re-run;
+ * only the `classifyPath` classification is checked to identify hard conflicts.
+ */
+export function scoreAgainstOracles(candidate: FileSet, base: FileSet, oracles: FileSet[]): number {
+  let total = 0;
+  for (const oracle of oracles) {
+    const allPaths = new Set<string>([
+      ...base.files.keys(),
+      ...candidate.files.keys(),
+      ...oracle.files.keys(),
+    ]);
+    for (const path of allPaths) {
+      const c = classifyPath(path, base, candidate, oracle);
+      // `both_different` means candidate and oracle diverged on a file that
+      // existed in base — a likely conflict if the oracle branch were merged.
+      // `a_added_b_added_diff` means both candidate and oracle added the same
+      // path with different content — also a conflict.
+      if (c.kind === 'both_different' || c.kind === 'a_added_b_added_diff') {
+        total++;
+      }
+    }
+  }
+  return total;
+}
+
 export async function tier1Merge(
   base: FileSet,
   a: FileSet,
   b: FileSet,
-  opts?: { workspaceRoot?: string },
+  opts?: { workspaceRoot?: string; oracleBranches?: FileSet[] },
 ): Promise<MergeResult> {
   const result = new Map<string, string>();
   const allPaths = new Set<string>([...base.files.keys(), ...a.files.keys(), ...b.files.keys()]);
@@ -632,6 +666,54 @@ export async function tier1Merge(
 
   if (unhandled) {
     return { outcome: 'unhandled', reason: unhandled, renamesApplied };
+  }
+
+  // Tier 2 oracle (whitepaper §6.4, engineering-plan §7.3):
+  // When Tier 1 produces multiple candidate trees, score each against the
+  // provided oracle branches (other in-development branches that serve as
+  // ground truth for downstream compatibility). Pick the candidate with the
+  // lowest conflict score. If scores are tied, fall through to a Tier 3
+  // dilemma.
+  //
+  // Currently Tier 1 always produces a single candidate tree, so the oracle
+  // never fires. The infrastructure is here for completeness and for test
+  // corpus scenarios that exercise oracle selection (fixtures with branch_c/).
+  //
+  // When multiple candidates exist they will be supplied as an array here;
+  // for now we assert the single-candidate invariant so the oracle is a no-op.
+  const candidates: Array<{ id: string; files: Map<string, string> }> = [
+    { id: 'candidate_0', files: result },
+  ];
+  if (candidates.length > 1 && opts?.oracleBranches && opts.oracleBranches.length > 0) {
+    const scored = candidates.map((cand) => ({
+      cand,
+      score: scoreAgainstOracles({ files: cand.files }, base, opts.oracleBranches!),
+    }));
+    scored.sort((x, y) => x.score - y.score);
+    const best = scored[0]!;
+    const second = scored[1]!;
+    if (best.score < second.score) {
+      // Clear winner — use it.
+      result.clear();
+      for (const [p, c] of best.cand.files) result.set(p, c);
+    } else {
+      // Tied — emit a Tier 3 dilemma.
+      return {
+        outcome: 'dilemma',
+        dilemma: {
+          sharp_dilemma: 1,
+          kind: 'dilemma',
+          reason:
+            'Tier 2 oracle: multiple candidates tied; cannot determine correct merge automatically',
+          candidates: scored.map((s) => ({
+            id: s.cand.id,
+            summary: `oracle conflict score: ${s.score}`,
+          })),
+          involved_paths: [...result.keys()],
+        },
+        renamesApplied,
+      };
+    }
   }
 
   // Pre-merge hooks gate (whitepaper §6.3): after Tier 1 intrinsic
