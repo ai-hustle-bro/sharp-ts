@@ -18,6 +18,10 @@
  * format vs edit, whitespace vs edit, reorder additions to the same
  * region. These slot into Phase 19 follow-ups.
  */
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { discoverHooks, runHooks } from '../hooks';
 import {
   detectLanguage,
   detectRenames,
@@ -451,7 +455,27 @@ async function detectRenamesAcrossTrees(base: FileSet, a: FileSet): Promise<Dete
   return all;
 }
 
-export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise<MergeResult> {
+/**
+ * Write a Map<string, string> file tree to `dest` (created if absent).
+ * Used to materialize a candidate merged tree for hook execution.
+ */
+async function materializeCandidateTree(dest: string, files: Map<string, string>): Promise<void> {
+  await mkdir(dest, { recursive: true });
+  for (const [path, content] of files) {
+    const parts = path.split('/');
+    if (parts.length > 1) {
+      await mkdir(join(dest, ...parts.slice(0, -1)), { recursive: true });
+    }
+    await writeFile(join(dest, path), content, 'utf8');
+  }
+}
+
+export async function tier1Merge(
+  base: FileSet,
+  a: FileSet,
+  b: FileSet,
+  opts?: { workspaceRoot?: string },
+): Promise<MergeResult> {
   const result = new Map<string, string>();
   const allPaths = new Set<string>([...base.files.keys(), ...a.files.keys(), ...b.files.keys()]);
 
@@ -608,6 +632,48 @@ export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise
 
   if (unhandled) {
     return { outcome: 'unhandled', reason: unhandled, renamesApplied };
+  }
+
+  // Pre-merge hooks gate (whitepaper §6.3): after Tier 1 intrinsic
+  // verification produces a clean_ok candidate, run any installed
+  // pre-merge hooks before Tier 2 oracle considers the tree.
+  if (opts?.workspaceRoot) {
+    const hookPaths = await discoverHooks(opts.workspaceRoot, 'pre-merge');
+    if (hookPaths.length > 0) {
+      const tmpRoot = await mkdtemp(join(tmpdir(), 'sharp-pre-merge-'));
+      try {
+        await materializeCandidateTree(tmpRoot, result);
+        const hookRun = await runHooks(hookPaths, {
+          cwd: tmpRoot,
+          context: { event: 'pre-merge', workspaceRoot: opts.workspaceRoot },
+        });
+        if (!hookRun.ok) {
+          const failed = hookRun.results[hookRun.results.length - 1]!;
+          return {
+            outcome: 'dilemma',
+            dilemma: {
+              sharp_dilemma: 1,
+              kind: 'dilemma',
+              reason: `pre-merge hook vetoed the candidate tree: ${failed.hookPath} exited ${failed.timedOut ? 'timed out' : failed.exitCode}${failed.stderr ? ` — ${failed.stderr.trim()}` : ''}`,
+              candidates: [
+                {
+                  id: 'fix_and_retry',
+                  summary: 'resolve the issue the hook reported and retry the merge',
+                },
+                {
+                  id: 'skip_hooks',
+                  summary: 'retry without hooks (remove or disable the failing hook)',
+                },
+              ],
+              involved_paths: [...result.keys()],
+            },
+            renamesApplied,
+          };
+        }
+      } finally {
+        await rm(tmpRoot, { recursive: true, force: true });
+      }
+    }
   }
 
   return { outcome: 'clean_ok', files: result, renamesApplied };
