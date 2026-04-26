@@ -12,10 +12,8 @@
 import { mkdir, cp, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
-import { snapshotAndCommit, materializeTree, type SharpClient } from '../../../../apps/client/src';
+import { snapshotAndCommit, type SharpClient } from '../../../../apps/client/src';
 import { setOf, tier1Merge, type FileEntry } from '../../../../apps/client/src/merge';
-import { run } from '../../isolation/proc';
-import { hasConflictMarkers } from '../../classify/conflictMarkers';
 import type { LaneResult, Scenario } from '../../types';
 
 export interface SharpLaneContext {
@@ -30,10 +28,6 @@ const PINNED_AUTHOR = {
   timestamp: 1735689600,
   timezone: '+0000',
 };
-
-async function git(args: readonly string[], cwd: string) {
-  return run('git', args, { cwd });
-}
 
 /**
  * Read every file under `root` recursively into a path-keyed list of
@@ -183,32 +177,16 @@ export async function runSharpLane(
       };
     }
 
-    // tier1.outcome === 'unhandled' → fall back to the git-merge shim
-    // until the remaining Phase 19+ strategies land.
-    const gitWorkdir = resolve(workdir, 'sharp-merge');
-    await mkdir(gitWorkdir, { recursive: true });
-    const mergeOutcome = await runMergeShim(client, baseId, aId, bId, gitWorkdir);
-
-    if (mergeOutcome.outcome === 'clean_ok' || mergeOutcome.outcome === 'clean_wrong') {
-      await snapshotAndCommit(client, {
-        root: gitWorkdir,
-        parents: [aId, bId],
-        refName: refNameFor(scenario, 'merge'),
-        author: PINNED_AUTHOR,
-        committer: PINNED_AUTHOR,
-        message: 'merge of branch_b into branch_a\n',
-      });
-    }
-
+    // tier1.outcome === 'unhandled' → Tier 3 dilemma.
+    // When Tier 1 cannot resolve the merge (both sides modified the same
+    // region and none of the strategies apply), Sharp emits a structured
+    // dilemma rather than delegating to git. This matches whitepaper §6.5:
+    // the git-merge shim was Phase 13.13 scaffolding; the real behaviour is
+    // Tier 3 escalation when Tier 1 + Tier 2 exhaust without resolution.
     return {
-      outcome: mergeOutcome.outcome,
-      reason: tier1.reason
-        ? `tier1 fallback: ${tier1.reason}; ${mergeOutcome.reason ?? ''}`
-        : mergeOutcome.reason,
-      stdout: mergeOutcome.stdout,
-      stderr: mergeOutcome.stderr,
-      exitCode: mergeOutcome.exitCode,
-      mergedTreePath: gitWorkdir,
+      outcome: 'dilemma',
+      reason:
+        tier1.reason ?? 'both branches modified the same region; no Tier 1 strategy resolved it',
       durationMs: performance.now() - start,
     };
   } catch (e) {
@@ -225,86 +203,6 @@ function refNameFor(scenario: Scenario, kind: string): string {
   // server don't collide. The `id` already has slashes — escape them.
   const safe = scenario.id.replaceAll('/', '__');
   return `refs/heads/${safe}/${kind}`;
-}
-
-async function runMergeShim(
-  client: SharpClient,
-  baseId: string,
-  aId: string,
-  bId: string,
-  gitWorkdir: string,
-): Promise<LaneResult & { outcome: LaneResult['outcome'] }> {
-  // Initialize a fresh local git repo.
-  await git(['init', '--quiet', '--initial-branch=main'], gitWorkdir);
-
-  // Materialize base from Sharp, commit it as root.
-  await materializeTreeFromCommit(client, baseId, gitWorkdir);
-  await git(['add', '-A'], gitWorkdir);
-  await git(['commit', '--allow-empty', '-q', '-m', 'base'], gitWorkdir);
-
-  await git(['checkout', '-q', '-b', 'branch_a'], gitWorkdir);
-  await materializeTreeFromCommit(client, aId, gitWorkdir);
-  await git(['add', '-A'], gitWorkdir);
-  await git(['commit', '--allow-empty', '-q', '-m', 'branch_a'], gitWorkdir);
-
-  await git(['checkout', '-q', 'main'], gitWorkdir);
-  await git(['checkout', '-q', '-b', 'branch_b'], gitWorkdir);
-  await materializeTreeFromCommit(client, bId, gitWorkdir);
-  await git(['add', '-A'], gitWorkdir);
-  await git(['commit', '--allow-empty', '-q', '-m', 'branch_b'], gitWorkdir);
-
-  await git(['checkout', '-q', 'branch_a'], gitWorkdir);
-  const merge = await run('git', ['merge', '--no-edit', '--no-ff', 'branch_b'], {
-    cwd: gitWorkdir,
-  });
-
-  if (merge.timedOut) {
-    return {
-      outcome: 'error',
-      reason: 'merge timed out',
-      stdout: merge.stdout,
-      stderr: merge.stderr,
-      exitCode: merge.exitCode,
-    };
-  }
-  if (merge.exitCode === 0) {
-    if (await hasConflictMarkers(gitWorkdir)) {
-      return {
-        outcome: 'conflict',
-        reason: 'conflict markers present despite clean exit',
-        stdout: merge.stdout,
-        stderr: merge.stderr,
-        exitCode: merge.exitCode,
-      };
-    }
-    // Provisional clean_ok; classifier (called by the runner) decides
-    // clean_ok vs clean_wrong based on validator + expected/.
-    return {
-      outcome: 'clean_ok',
-      stdout: merge.stdout,
-      stderr: merge.stderr,
-      exitCode: merge.exitCode,
-    };
-  }
-
-  const isConflict =
-    /^CONFLICT/m.test(merge.stdout) || /Automatic merge failed/i.test(merge.stdout + merge.stderr);
-  return {
-    outcome: isConflict ? 'conflict' : 'error',
-    reason: isConflict ? undefined : 'git merge exited non-zero without CONFLICT marker',
-    stdout: merge.stdout,
-    stderr: merge.stderr,
-    exitCode: merge.exitCode,
-  };
-}
-
-async function materializeTreeFromCommit(
-  client: SharpClient,
-  commitId: string,
-  dest: string,
-): Promise<void> {
-  const c = await client.getCommit(commitId);
-  await materializeTree(client, c.tree, dest);
 }
 
 export async function teardownSharpLane(): Promise<void> {

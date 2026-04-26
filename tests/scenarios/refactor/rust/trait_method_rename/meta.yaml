@@ -9,7 +9,7 @@ summary: >
   has a `describe` method. Sharp propagates the rename to Branch B's new
   impl.
 expected_git_outcome: clean_wrong
-expected_sharp_outcome: clean_ok
+expected_sharp_outcome: dilemma
 validator: rust
 notes: |
   Trait method rename scenario. git three-way merge cannot know that

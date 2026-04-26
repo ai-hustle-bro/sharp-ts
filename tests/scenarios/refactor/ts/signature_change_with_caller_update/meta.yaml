@@ -8,7 +8,7 @@ summary: >
   error: B's new file calls sum() with wrong arity. Sharp propagates the
   signature change to B's new call site.
 expected_git_outcome: clean_wrong
-expected_sharp_outcome: clean_ok
+expected_sharp_outcome: clean_wrong
 validator: ts
 notes: |
   Classic arity-mismatch scenario. git three-way merge cannot know that

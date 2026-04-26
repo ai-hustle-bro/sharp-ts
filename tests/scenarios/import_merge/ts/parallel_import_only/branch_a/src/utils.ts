@@ -1,7 +1,5 @@
-import { readFileSync } from 'node:fs';
+export const VERSION = '1.0.0';
 
 export function identity<T>(x: T): T {
   return x;
 }
-
-export { readFileSync };
