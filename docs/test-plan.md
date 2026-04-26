@@ -133,65 +133,49 @@ Each lane produces one of four outcomes per scenario:
 | `clean_ok`      | Merge completed without conflict markers, and the resulting tree matches `expected/` and/or passes `validator.sh`. |
 | `clean_wrong`   | Merge completed without conflict markers, but the resulting tree fails `validator.sh` or differs from `expected/`. **The dangerous case.** |
 | `conflict`      | The tool emitted conflict markers or refused to complete the merge automatically.         |
+| `dilemma`       | Sharp-only. Sharp deterministically refused to pick between two semantically valid resolutions and returned a structured description of the disagreement to the caller. See §6.1 Tier 3. The git lane has no equivalent and emits `conflict` instead. |
 | `error`         | The tool crashed, hung, or otherwise failed to produce a defined outcome.                 |
 
 The corpus is built around two failure modes for `git`: `conflict` (visible failure, requires a human) and `clean_wrong` (silent failure, often shipped to production). Sharp's job is to convert as many of these as possible into `clean_ok`.
 
-### 6.1 Acceptable-but-Not-Unique Merges
+### 6.1 Ambiguous Merges Are a Bug, Not a Feature
 
-Some merges have more than one defensibly correct outcome — multiple legal orderings of imports, different placements of a newly-added function, alternative formulations of the same refactor. A single `expected/` tree is the wrong primitive for these scenarios, and falling back to "any tree the validator accepts" is too permissive (it can't distinguish a *better* merge from a merely-passing one). The harness therefore supports two complementary mechanisms:
+A core design assumption of Sharp's merge model is that **two-defensibly-correct-outcomes scenarios should be vanishingly rare**. Most apparent ambiguity in textual three-way merge — competing import orderings, "which side's variable name wins," reordering of unrelated additions — is an artifact of treating code as lines rather than as a structured graph. With AST-level matching, symbol-aware rename tracking, and structural diff, the vast majority of those cases collapse to a single deterministic answer. If the corpus accumulates many "either resolution is fine" scenarios, that is evidence Sharp's semantic model is too coarse, not evidence we need a richer scoring DSL.
 
-#### Scoring
+So we explicitly **do not** introduce a scoring system, weighted axes, or per-fixture rank tuning. Those mechanisms paper over a weak merge model with calibration knobs. We want the merge model strong enough that calibration is unnecessary.
 
-Scenarios may declare a **scorer** instead of (or alongside) `expected/`. A scorer is a script that takes the merged tree and emits a numeric score plus a category. Examples:
+For the residual cases that do occur, the resolution is automatic and tiered:
 
-* Number of preserved logical hunks from each parent.
-* AST-level edit distance to a reference resolution.
-* Conformance to the project's formatter (`cargo fmt --check`, `prettier --check`).
-* Number of redundant or dead nodes introduced.
+#### Tier 1 — Deterministic semantic merge (the common case)
 
-`meta.yaml` declares the scoring contract:
+Sharp's semantic merge produces a single result. `expected/` matches; `validator.sh` passes; outcome is `clean_ok`. Most of the corpus lands here.
 
-```yaml
-scoring:
-  scorer: scorer.sh
-  min_acceptable: 0.6              # below this is treated as clean_wrong
-  target_score: 0.9                # Sharp must meet or exceed this for clean_ok
-  weight:
-    hunk_preservation: 0.5
-    ast_distance: 0.3
-    format_conformance: 0.2
-```
+#### Verification gate — every candidate must compile
 
-Scoring lets the harness rank lanes against each other on the same scenario: if `git`'s clean merge scores 0.4 and Sharp's scores 0.85, that's a quantified win even when both technically "pass" a validator.
+Every candidate tree produced by Tier 1 (or surviving to Tier 2) is run through a language-aware verification gate before Sharp accepts it: Tree-sitter parse + symbol resolution, plus a compiler check shelled out to the language's own toolchain (`tsc --noEmit` for TypeScript, `cargo check` for Rust). Candidates that fail the gate are dropped; if all candidates fail, Sharp escalates to Tier 3 with the verification failures attached.
 
-#### Third-Branch Tie-Break (Downstream Oracle)
+The practical consequence for the harness: **Sharp's `clean_ok` output compiles by construction**. The dangerous `clean_wrong` outcome class — a syntactically valid but semantically broken merge — should be a near-empty cell in the differential table for TypeScript and Rust scenarios. If it isn't, either the verification gate has a hole or the validator is testing something the compiler can't see (legitimately interesting), and the per-scenario log should make that distinction obvious.
 
-When a scenario reduces from real history, we often have a **third branch** representing how development actually continued *after* the merge — fixes applied to a bad merge, follow-up commits that reveal what the correct merge should have been, or a sibling PR that captured the right answer.
+#### Tier 2 — Automatic downstream-oracle resolution
 
-The harness lets a scenario declare `branch_c/` as a **downstream oracle**:
+When Sharp's semantic merge genuinely cannot pick between two candidate resolutions, it consults the repository's other in-development branches as a downstream oracle. This is **automatic**, not a fixture-author opt-in: if the repository has additional branches reachable from the same parent, Sharp uses them. The principle: code on other branches is implicit ground truth about how the codebase is actually evolving; a candidate merge that composes cleanly with that evolution is the right one.
 
-```
-tests/scenarios/refactor/rename_with_late_callsite/
-├── meta.yaml
-├── base/
-├── branch_a/
-├── branch_b/
-├── branch_c/         # downstream evolution; not part of the merge inputs
-└── ...
-```
+For the test harness, fixtures may optionally provide additional branches as `branch_c/`, `branch_d/`, … in the scenario directory. They are **not** merge inputs and **not** declared in `meta.yaml` as oracles per scenario — the harness simply makes any such branch available to Sharp's oracle path the way a real repository would. Sharp picks the candidate whose post-merge tree introduces zero new conflicts when 3-way-merged against the oracle branches.
 
-`branch_c/` is *not* a merge input. It is treated as additional ground truth. The classification rules are:
+If no extra branches are provided, Tier 2 is skipped and Sharp falls through to Tier 3.
 
-* If the lane's merged tree, when then 3-way-merged with `branch_c` against `branch_a`, produces zero conflicts and a clean result — strong evidence the merge was correct relative to how the code actually evolved.
-* If merging the lane's output with `branch_c` produces conflicts that are *not present* when merging `expected/` with `branch_c`, the lane's merge is downgraded toward `clean_wrong`.
-* When two candidate merges both score well on the scorer, the one that better composes with `branch_c` wins.
+#### Tier 3 — Structured dilemma returned to the agent
 
-This mechanism is especially valuable when mining real-world conflicts (Phase 4): a "bad merge" commit and its fix-up commit naturally provide `branch_a / branch_b → bad_merged`, and the fix-up provides `branch_c`. The corpus learns from how humans actually corrected the merge, without a fixture author having to hand-author the canonical resolution.
+If neither deterministic semantic merge nor the oracle path can pick a winner, Sharp does **not** silently pick one and does **not** emit textual conflict markers. It produces a structured `dilemma` describing the disagreement: which AST nodes are in tension, what the candidate resolutions are, what the oracle branches said (if anything), and what the agent would need to know to decide. This is returned to the calling agent harness as a first-class outcome.
 
-#### Combining the two
+The expectation is that Tier 3 fires rarely in practice. When it does, the agent has enough information to make a real decision rather than guess at conflict markers. If Tier 3 fires often on a category of scenarios, that is a signal to strengthen the semantic model upstream — not to add ranking knobs downstream.
 
-Scoring and third-branch tie-break are independent and can be combined. A scenario may declare both: the scorer produces a candidate ranking, and `branch_c` breaks ties or downgrades scores when downstream composition fails. `expected/` remains the simplest primitive and stays available for scenarios with a single canonical resolution.
+#### Fixture implications
+
+* `meta.yaml` gets no scoring fields. The full schema stays as in §5.
+* `expected/` is the primary source of truth for a single-canonical-answer scenario.
+* `validator.sh` remains the escape hatch for scenarios where multiple trees are acceptable but the harness can verify correctness behaviourally.
+* `expected_sharp_outcome: dilemma` is a legitimate target for scenarios specifically designed to exercise Tier 3. They should be rare in the corpus and each one should carry a `notes:` paragraph explaining why no oracle could resolve it.
 
 ## 7. Test Runner Mechanics
 
@@ -321,12 +305,11 @@ Implementation language for the harness is open — Python is the path-of-least-
 ## 13. Open Questions
 
 * **Validator wrappers per language.** TypeScript scenarios will commonly want `bun test` or `vitest run`; Rust scenarios will want `cargo test` or `cargo build`. The harness should ship stock wrapper scripts (`validators/ts.sh`, `validators/rust.sh`) so each fixture doesn't reinvent them, while `validator.sh` remains the escape hatch for unusual cases.
-* **Scorer reuse.** Several scoring axes (AST edit distance, hunk preservation, formatter conformance) will recur across many scenarios. Provide a small library of stock scorers and allow `meta.yaml` to compose them, so most fixtures don't need a hand-written `scorer.sh`.
-* **Third-branch oracle authoring.** When fixtures are reduced from real OSS history, automating the extraction of `branch_c` from follow-up commits (`git log --merges` + revert/fixup detection) is the unlock for Phase 4 corpus growth. Tooling for this lives outside the harness proper but is on the critical path.
-* **Mining real-world conflicts (Phase 4) without polluting the corpus with project-specific noise.** Need a reduction methodology — likely some combination of dependency stripping, name anonymization, and minimum-failing-subset selection — before scale-up.
+* **Dilemma format.** The exact shape of the structured `dilemma` payload Sharp returns to a caller (involved AST nodes, candidate resolutions, oracle results consulted) needs a concrete schema. This blocks Phase 3 work but not Phase 1 / 2.
+* **Mining real-world conflicts (Phase 4) without polluting the corpus with project-specific noise.** Need a reduction methodology — likely some combination of dependency stripping, name anonymization, and minimum-failing-subset selection — before scale-up. Real-world history naturally provides downstream branches (the post-merge fix-up commits) that can be projected as `branch_c/` etc. for Tier 2 oracle exercise.
 
 ### Resolved (recorded for posterity)
 
 * **Postgres provisioning** — adopt the superfield-wide `postgres:16-alpine` + docker compose pattern (§7), with the meta sanity-check workflow used in `template`. No `pg_tmp`, no two-mode fork.
 * **Seed-corpus languages** — TypeScript and Rust, matching the superfield internal stack (§8).
-* **Acceptable-but-not-unique merges** — scoring and downstream-oracle (`branch_c`) tie-breaking, both first-class in `meta.yaml` (§6.1).
+* **Ambiguous-merge handling** — no scoring system. Three tiers (§6.1): deterministic semantic merge, automatic downstream-oracle when the repo has other branches, structured `dilemma` returned to the calling agent if both fail. Tier 3 is expected to be rare; if it isn't, that's a signal to strengthen the semantic model upstream rather than add ranking knobs.

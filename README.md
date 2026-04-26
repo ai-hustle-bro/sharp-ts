@@ -299,9 +299,48 @@ To state plainly: model id, harness version, tool versions, decoding parameters,
 
 ## **6. Semantic Diff and Merge**
 
-In v1, ASTs and other semantic representations are queryable artifacts. **Semantic diff** is a v1 capability: differences can be computed and inspected at AST and symbol level, in addition to textual diffs. Semantic information also **informs** human-style three-way merge as a v1 nice-to-have, surfacing structural context to a human or agent resolving a textual conflict.
+Sharp's merge contract is the central reason an autonomous agent harness can adopt it. The underlying concern is real: in a lights-out harness there is no human to catch a bad merge, and a silent wrong-merge is a production incident. Sharp's answer is a three-tier merge model whose explicit guarantee is that **Sharp never silently picks between two semantically valid resolutions**.
 
-**Algorithmic semantic merge** — node-level matching, structure-aware automatic conflict resolution, cross-language normalization — is explicitly future work. The reason is operational: in an autonomous lights-out harness there is no human in the loop to catch a bad merge, and a wrong-merge is a production incident. Until semantic merge can be shown to fail safely under autonomous use, Sharp does not ship it as an automatic resolution strategy.
+### **6.1 Tier 1 — Deterministic Semantic Merge**
+
+In v1, ASTs and other semantic representations (§2.3) are queryable artifacts *and* the inputs to merge. With AST-level matching and symbol-aware rename tracking, the vast majority of cases that text-merge classifies as conflicts (or, worse, silently mis-resolves) collapse to a single deterministic answer. This is the common path. The corpus expectation is that most scenarios land here.
+
+**Semantic diff** — differences computed and surfaced at AST and symbol level, in addition to textual diffs — is the user-facing projection of the same machinery.
+
+### **6.2 Verification Gate**
+
+Every candidate merge tree produced by Tier 1 must pass a **language-aware verification gate** before Sharp accepts it. The gate combines:
+
+* **Structural validity** — the merged tree parses (Tree-sitter), symbol references resolve against the merged symbol table, function arities and import targets are consistent. Sharp owns this directly.
+* **Compiler check** — Sharp shells out to the language's own typechecker / borrow-checker on the candidate tree. For v1, this means `tsc --noEmit` for TypeScript and `cargo check` for Rust. The compiler is the authoritative oracle for "does this code make sense"; Sharp does not reimplement it.
+* **Control-flow integrity** — post-v1, control-flow graph analysis catches a further class of merge breakages (unreachable code introduced by partial application of a refactor, control flows that no longer terminate, etc.). v1 leaves CFG analysis as future work; Tree-sitter parse plus compiler check covers the largest concrete failure modes for the supported languages.
+
+A candidate that fails the gate is **not** emitted as a successful merge. If Tier 1 produces exactly one candidate and it fails the gate, Sharp escalates directly to Tier 3 with the verification failures attached. If Tier 1 produces multiple candidates and some fail, the failing ones are dropped before Tier 2 considers them.
+
+The practical effect of the gate is that **Sharp's clean merges compile**. The "silent wrong-merge that ships to production because text-merge happened to produce a syntactically valid but semantically broken tree" failure mode — `clean_wrong` in the test-harness vocabulary — is structurally prevented for supported languages, not just hoped against by downstream test runs.
+
+### **6.3 Tier 2 — Automatic Downstream Oracle**
+
+When Tier 1 produces more than one candidate resolution, Sharp does not ask the user to choose. It consults the repository's other in-development branches as an oracle. The premise: code on other branches reachable from the same parent is implicit ground truth about how the codebase is actually evolving. A candidate resolution that 3-way-merges cleanly with that evolution is the correct one; a candidate that introduces new conflicts against it is not.
+
+This consultation is automatic and requires no annotation. Operators do not flag oracle branches; agents do not configure scoring weights. Sharp simply uses the DAG it already has.
+
+### **6.4 Tier 3 — Structured Dilemma**
+
+If neither Tier 1+verification nor Tier 2 can pick a winner — or if every Tier-1 candidate fails the verification gate — Sharp returns a **structured dilemma** to the calling agent: which AST nodes are in tension, what the candidate resolutions were, which verification failures each candidate produced, what the oracle path concluded (if anything), and what additional information would resolve the disagreement. Sharp never silently picks one and never emits textual conflict markers in this case.
+
+Tier 3 is expected to be rare in practice. If a category of scenarios reliably falls through to Tier 3, that is a signal that Sharp's semantic model needs strengthening at Tier 1 — not that the model needs scoring knobs or weighted axes. Sharp explicitly **does not** ship a merge-scoring DSL: scoring papers over a weak merge model with calibration; we want the model strong enough that calibration is unnecessary.
+
+### **6.5 Why This Is Safe for Autonomous Use**
+
+The three-tier contract plus the verification gate is what makes algorithmic semantic merge tractable in a lights-out setting:
+
+* Tier 1 produces a single answer or no answer — never a coin flip between two valid trees.
+* The verification gate ensures any answer Sharp emits compiles and structurally type-checks; broken merges are caught at the merge boundary, not in CI.
+* Tier 2 uses real history, not heuristics, to break the rare ties that survive verification.
+* Tier 3 escalates to the caller with a precise description of the choice — including the verification failures from any rejected candidates — so the agent has enough information to decide rather than guess at conflict markers.
+
+Cross-language algorithmic semantic merge — a single normalized engine spanning unrelated language families — remains out of scope for v1 (§0). Per-language semantic merge for the languages superfield uses internally (TypeScript and Rust; see `docs/test-plan.md`) is what v1 ships, and the verification gate uses each language's own compiler as the authority on "does this tree make sense."
 
 ---
 
@@ -405,7 +444,7 @@ v1 ships a working VCS — `objects`, `refs`, `commits`, full DAG support, and t
 * **Server.** Postgres schema covering `objects` (with the `algo` column from §4.0), `refs`, `commits`, `representations`, `commit_metadata`, `episodes`, `episode_artifacts`, and `episode_links`.
 * **HTTP/library API.** Endpoints for object put/get, ref read/update, commit create, episode open / append-artifact / finish, episode query, semantic-representation upsert/query, and the two Git interop operations (import, export).
 * **CLI.** Git-shaped subset for working inside Sharp: `sharp init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push` (Sharp client ↔ Sharp server). Git interop namespace: `sharp git import <url>` and `sharp git export <branch> <url>`. Operator commands: `sharp episode list`, `sharp episode show`, `sharp episode redact`, and `sharp query <sql>` for ad-hoc reads against the unified store.
-* **Semantic layer in v1.** File path, language detection, AST hash via Tree-sitter, top-level symbols, function ranges, and basic symbol references. Stored as queryable artifacts only; not consumed by merge.
+* **Semantic layer in v1.** File path, language detection, AST via Tree-sitter, top-level symbols, function ranges, and basic symbol references — for TypeScript and Rust. Consumed by the Tier 1 merge model (§6.1) and by the verification gate (§6.2) which shells out to `tsc --noEmit` and `cargo check` respectively. Control-flow graphs and cross-language normalization are post-v1 (§11.5).
 
 ### **11.3 What Gets Validated**
 
