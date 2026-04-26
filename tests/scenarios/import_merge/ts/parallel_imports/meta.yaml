@@ -1,0 +1,10 @@
+name: parallel_imports
+category: import_merge
+language: ts
+summary: >
+  Both branches add new imports at the top of the same file. git treats
+  the import block as a single hunk and reports a conflict whenever the
+  insertions differ.
+expected_git_outcome: conflict
+expected_sharp_outcome: clean_ok
+validator: ts
