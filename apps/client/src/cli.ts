@@ -120,6 +120,107 @@ async function refList(args: string[]): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Project commands
+// ---------------------------------------------------------------------------
+
+function clientUrlToken(args: string[]): { url: string; token: string; repo: string } {
+  const opts = readEnv();
+  const repo = parseFlag(args, '--repo', opts.repo);
+  if (!repo) {
+    process.stderr.write('sharp: repo required (--repo or SHARP_REPO)\n');
+    process.exit(2);
+  }
+  return { url: opts.url, token: opts.token, repo };
+}
+
+async function projectRegister(args: string[]): Promise<void> {
+  const { url, token, repo } = clientUrlToken(args);
+  const branchRef = parseFlag(args, '--branch');
+  const targetRef = parseFlag(args, '--target');
+  if (!branchRef || !targetRef) {
+    process.stderr.write('usage: sharp project register --branch <ref> --target <ref>\n');
+    process.exit(2);
+  }
+  const res = await fetch(`${url}/repos/${encodeURIComponent(repo)}/projections`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ branch_ref: branchRef, target_ref: targetRef }),
+  });
+  if (!res.ok) {
+    process.stderr.write(`project register failed: ${res.status} ${await res.text()}\n`);
+    process.exit(1);
+  }
+  const body = (await res.json()) as { branch_ref: string; target_ref: string; status: string };
+  process.stdout.write(
+    `registered projection ${body.branch_ref} -> ${body.target_ref} (status: ${body.status})\n`,
+  );
+}
+
+async function projectList(args: string[]): Promise<void> {
+  const { url, token, repo } = clientUrlToken(args);
+  const status = parseFlag(args, '--status');
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  const res = await fetch(`${url}/repos/${encodeURIComponent(repo)}/projections${qs}`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    process.stderr.write(`project list failed: ${res.status} ${await res.text()}\n`);
+    process.exit(1);
+  }
+  const body = (await res.json()) as {
+    projections: {
+      branch_ref: string;
+      target_ref: string;
+      status: string;
+      projection_commit: string | null;
+    }[];
+  };
+  for (const p of body.projections) {
+    process.stdout.write(
+      `${p.branch_ref}\t->\t${p.target_ref}\t${p.status}\t${p.projection_commit ?? '-'}\n`,
+    );
+  }
+}
+
+async function projectPreview(args: string[]): Promise<void> {
+  const { url, token, repo } = clientUrlToken(args);
+  const branchRef = parseFlag(args, '--branch');
+  const targetRef = parseFlag(args, '--target');
+  if (!branchRef || !targetRef) {
+    process.stderr.write('usage: sharp project preview --branch <ref> --target <ref>\n');
+    process.exit(2);
+  }
+  const encoded = encodeURIComponent(`${branchRef}__${targetRef}`);
+  const res = await fetch(`${url}/repos/${encodeURIComponent(repo)}/projections/${encoded}`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    process.stderr.write(`project preview failed: ${res.status} ${await res.text()}\n`);
+    process.exit(1);
+  }
+  const body = (await res.json()) as {
+    branch_ref: string;
+    target_ref: string;
+    status: string;
+    projection_commit: string | null;
+    dilemma: unknown;
+    computed_at: string;
+  };
+  process.stdout.write(
+    [
+      `branch_ref:        ${body.branch_ref}`,
+      `target_ref:        ${body.target_ref}`,
+      `status:            ${body.status}`,
+      `projection_commit: ${body.projection_commit ?? '(none)'}`,
+      `computed_at:       ${body.computed_at}`,
+      body.dilemma ? `dilemma:           ${JSON.stringify(body.dilemma, null, 2)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n') + '\n',
+  );
+}
+
 function printUsage(): void {
   process.stdout.write(
     [
@@ -130,6 +231,9 @@ function printUsage(): void {
       '  sharp admin issue-token --principal <p> --scope <s>',
       '  sharp repo list',
       '  sharp ref list [--repo <name>]',
+      '  sharp project register --branch <ref> --target <ref> [--repo <name>]',
+      '  sharp project list [--status <clean|dilemma|stale|error>] [--repo <name>]',
+      '  sharp project preview --branch <ref> --target <ref> [--repo <name>]',
       '',
       'Environment:',
       '  SHARP_URL    Sharp server base URL',
@@ -160,6 +264,14 @@ async function main(): Promise<number> {
     case 'ref': {
       const sub = args.shift();
       if (sub === 'list') return wrap(refList(args));
+      printUsage();
+      return 2;
+    }
+    case 'project': {
+      const sub = args.shift();
+      if (sub === 'register') return wrap(projectRegister(args));
+      if (sub === 'list') return wrap(projectList(args));
+      if (sub === 'preview') return wrap(projectPreview(args));
       printUsage();
       return 2;
     }
