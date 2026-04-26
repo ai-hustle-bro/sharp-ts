@@ -170,6 +170,35 @@ describe.skipIf(skip)('episodes', () => {
     expect(audits[0]?.count).toBe('1');
   });
 
+  it('analytics SQL passthrough returns rows; refuses non-SELECT and api_keys reads', async () => {
+    const op = (await issueToken(server!.sql, { principal: 'analyst', scope: 'operator' })).token;
+    const ok = await fetch(`${server!.url}/repos/eps/query`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${op}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sql: 'select count(*)::text as c from episodes' }),
+    });
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as { rows: { c: string }[] };
+    expect(Number(okBody.rows[0]?.c ?? 0)).toBeGreaterThan(0);
+
+    const refused = await fetch(`${server!.url}/repos/eps/query`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${op}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sql: 'delete from episodes' }),
+    });
+    expect(refused.status).toBe(400);
+    const body = (await refused.json()) as { error: { code: string } };
+    expect(body.error.code).toBe('query_refused');
+
+    // analytics_role cannot read api_keys
+    const denied = await fetch(`${server!.url}/repos/eps/query`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${op}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sql: 'select count(*) from api_keys' }),
+    });
+    expect(denied.status).toBe(400);
+  });
+
   // Suppress unused-symbol warning
   void idFromHex;
 });

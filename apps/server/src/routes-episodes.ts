@@ -17,6 +17,7 @@ import {
   type LinkRelation,
 } from './episodes';
 import { jsonError, jsonResponse, type RouteContext, type Router } from './router';
+import { QueryRefused, runAnalyticsQuery } from './analytics';
 
 async function repoIdFromCtx(ctx: RouteContext): Promise<string | undefined> {
   const r = await getRepo(ctx.sql, ctx.params.repo!);
@@ -180,8 +181,37 @@ async function handleGetEpisode(_req: Request, ctx: RouteContext): Promise<Respo
   });
 }
 
+async function handleAnalyticsQuery(req: Request, ctx: RouteContext): Promise<Response> {
+  const repoId = await repoIdFromCtx(ctx);
+  if (!repoId) return jsonError(404, 'repo_not_found', ctx.params.repo!);
+  const body = (await req.json().catch(() => null)) as
+    | { sql?: string; params?: unknown[] }
+    | null;
+  if (!body || typeof body.sql !== 'string') {
+    return jsonError(400, 'bad_request', 'sql is required');
+  }
+  try {
+    // Note: the read-only role is process-wide (no repo scoping in v1);
+    // the operator scope on the route is what gates access.
+    const result = await runAnalyticsQuery(ctx.sql as never, {
+      sql: body.sql,
+      params: body.params,
+    });
+    return jsonResponse(200, result);
+  } catch (e) {
+    if (e instanceof QueryRefused) return jsonError(400, 'query_refused', e.message);
+    return jsonError(400, 'query_failed', (e as Error).message);
+  }
+}
+
 export function registerEpisodeRoutes(router: Router): void {
   router
+    .add({
+      method: 'POST',
+      pattern: '/repos/:repo/query',
+      scope: 'operator',
+      handler: handleAnalyticsQuery,
+    })
     .add({
       method: 'POST',
       pattern: '/repos/:repo/episodes',
