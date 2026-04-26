@@ -37,7 +37,7 @@ For **TypeScript** and **Rust** in v1:
 - AST via Tree-sitter.
 - Top-level symbols, function ranges, basic symbol references.
 
-These representations are consumed by the Tier 1 merge model (whitepaper §6.1) and by the verification gate (whitepaper §6.2), which shells out to `tsc --noEmit` and `cargo check` respectively. Control-flow graphs and cross-language normalization are post-v1 (`research.md`).
+These representations are consumed by the Tier 1 merge model (whitepaper §6.1) and by Sharp's intrinsic structural verification (whitepaper §6.2). Sharp's merge engine does **not** shell out to language toolchains — checks like `tsc --noEmit` or `cargo check` are exposed through the hooks system (whitepaper §6.3); stock examples ship under `examples/hooks/`. Control-flow graphs and cross-language normalization are post-v1 (`research.md`).
 
 ## 3. What Gets Validated
 

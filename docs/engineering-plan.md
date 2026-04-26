@@ -9,7 +9,7 @@ This document is the design-level breakdown of what to build, in what order, and
 The harness in `tests/` defines what "done" looks like: every scenario in the seed corpus must flip from FAIL to PASS by the end of v1. To get there, this plan delivers:
 
 - **Sharp client basics.** A working VCS surface (`init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push`) operating against a Sharp server, with a working-tree shadow under `.sharp/`.
-- **Sharp client merge checks and execution.** The three-tier merge model from whitepaper §6 — deterministic semantic merge over Tree-sitter ASTs, a verification gate that shells out to `tsc --noEmit` and `cargo check`, automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation.
+- **Sharp client merge checks and execution.** The three-tier merge model from whitepaper §6 — deterministic semantic merge over Tree-sitter ASTs, intrinsic structural verification that Sharp owns directly (parse + symbol resolution; _no_ shell-out to language toolchains), automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation. Toolchain-specific checks (`tsc --noEmit`, `cargo check`, lints) are layered on through a Git-style **hooks** system that users opt into; the merge engine remains decoupled.
 - **Sharp server basics.** Postgres-backed content-addressed object store, refs with atomic compare-and-swap, commit creation, episode storage, semantic-representation storage, HTTP API.
 - **Sharp server analytics.** SQL-queryable development history. Hot indexes for the queries called out in v1-plan §6 (paths-touched, episode siblings, model success rates). A `sharp query <sql>` operator command that opens a read-only window onto the unified store.
 - **Git compatibility.** `sharp git import <url>` ingests an existing Git repository preserving the full DAG and byte-canonical objects; `sharp git export <branch> <url>` emits a fresh Git repository that any stock `git` client can clone, log, and check out — every commit on the exported branch is playable byte-for-byte.
@@ -50,7 +50,7 @@ This plan does **not** cover anything in [`research.md`](./research.md): cross-l
    v
 +--+----------------------------+
 | Merge Engine (§7)             |
-| Tier 1 / verification gate /  |
+| Tier 1 / intrinsic verify /   |
 | Tier 2 oracle / Tier 3 dilemma|
 +--+----------------------------+
    |
@@ -93,6 +93,7 @@ commit_paths (
 The `commit_paths` table is the analytics primitive that makes `"all episodes that touched file X"` cheap. Episode-side joins are `episode → promoted_commit → commit_paths`.
 
 Indexes that ship with v1:
+
 - `objects(algo, id)` — object lookup by hash. Composite so SHA-1 ↔ SHA-256 mixed repos still get a clean plan.
 - `refs(repo_id, name)` — already the PK.
 - `commit_paths(repo_id, path)` — the hot analytics index.
@@ -106,6 +107,7 @@ Object IDs are Git's content-addressing hash (SHA-1 by default; SHA-256 when the
 SHA-1DC (collision-detection variant) runs on intake; any collision-attempt-detection failure rejects the object. Implementation: a small native helper invoked over a stdin pipe, or a pure-TS port if one of acceptable performance exists. This is a hard requirement — we don't ship Sharp on raw SHA-1.
 
 The CAS API is intentionally narrow:
+
 - `putObject(repo, kind, payload) → id` — computes hash, inserts on conflict-skip, returns ID.
 - `getObject(repo, id) → { kind, payload }` — single point read.
 - `objectExists(repo, id) → boolean` — for negotiation during clone/pull.
@@ -142,6 +144,7 @@ A commit-create operation is more than a row insert; it must:
 ### 3.5 Episode Tables
 
 Already specified in whitepaper §5.1. Implementation notes:
+
 - `episodes.tool_versions` and `decoding_params` are jsonb. Indexed via `gin (tool_versions jsonb_path_ops)` so `decoding_params @> '{...}'` queries plan well.
 - `episode_artifacts.content_ref` always points into `objects.id` for the same repo. A `kind in ('prompt','context','tool_call','tool_result','intermediate_patch','validation','judge')` check enforced at the schema level.
 - `episode_artifacts.inline` is jsonb; payload size cap enforced by a check constraint (`octet_length(inline::text) < 64 * 1024`) so callers can't accidentally inline a megabyte. Above the cap → must use `content_ref`.
@@ -156,28 +159,28 @@ Already specified in whitepaper §5.1. Implementation notes:
 
 ### 4.1 Surface
 
-| Verb + path                             | Purpose                                                                 |
-| --------------------------------------- | ----------------------------------------------------------------------- |
-| `POST /repos`                           | Create a repo. Server-admin operation                                    |
-| `GET  /repos`                           | List repos                                                               |
-| `PUT  /repos/:repo/objects/:id`         | Idempotent object put with `kind` query param; body is the inflated payload |
-| `GET  /repos/:repo/objects/:id`         | Object get; body is the inflated payload, `Content-Type: application/octet-stream`, `X-Sharp-Kind` header |
-| `HEAD /repos/:repo/objects/:id`         | Existence check (no body) for clone/pull negotiation                     |
-| `GET  /repos/:repo/refs`                | List refs                                                                |
-| `GET  /repos/:repo/refs/*`              | Read a single ref                                                        |
-| `PUT  /repos/:repo/refs/*`              | Atomic CAS update (`If-Match: <old-hash>`; missing header = create-only) |
-| `POST /repos/:repo/commits`             | High-level create-commit; takes tree, parents, author, message; returns id |
-| `POST /repos/:repo/episodes`            | Open an episode; returns episode id                                      |
-| `POST /repos/:repo/episodes/:id/artifacts` | Append an artifact (one row per call)                                  |
-| `POST /repos/:repo/episodes/:id/finish` | Finalize with status and optional `promoted_commit`                      |
-| `POST /repos/:repo/episodes/:id/links`  | Link to another episode with a relation                                  |
-| `GET  /repos/:repo/episodes`            | Query episodes (filter params: model_id, status, parent_commit, …)       |
-| `POST /repos/:repo/representations/:object_id/:layer` | Upsert a semantic representation                          |
-| `GET  /repos/:repo/representations/:object_id/:layer` | Read a semantic representation                            |
-| `POST /repos/:repo/git/import`          | One-shot: ingest a Git URL or a local bare repo path                     |
-| `POST /repos/:repo/git/export`          | One-shot: emit a linear branch to a Git URL or bare repo path            |
-| `POST /repos/:repo/query`               | Read-only SQL passthrough (operator scope only)                          |
-| `GET  /healthz`                         | Liveness                                                                 |
+| Verb + path                                           | Purpose                                                                                                   |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `POST /repos`                                         | Create a repo. Server-admin operation                                                                     |
+| `GET  /repos`                                         | List repos                                                                                                |
+| `PUT  /repos/:repo/objects/:id`                       | Idempotent object put with `kind` query param; body is the inflated payload                               |
+| `GET  /repos/:repo/objects/:id`                       | Object get; body is the inflated payload, `Content-Type: application/octet-stream`, `X-Sharp-Kind` header |
+| `HEAD /repos/:repo/objects/:id`                       | Existence check (no body) for clone/pull negotiation                                                      |
+| `GET  /repos/:repo/refs`                              | List refs                                                                                                 |
+| `GET  /repos/:repo/refs/*`                            | Read a single ref                                                                                         |
+| `PUT  /repos/:repo/refs/*`                            | Atomic CAS update (`If-Match: <old-hash>`; missing header = create-only)                                  |
+| `POST /repos/:repo/commits`                           | High-level create-commit; takes tree, parents, author, message; returns id                                |
+| `POST /repos/:repo/episodes`                          | Open an episode; returns episode id                                                                       |
+| `POST /repos/:repo/episodes/:id/artifacts`            | Append an artifact (one row per call)                                                                     |
+| `POST /repos/:repo/episodes/:id/finish`               | Finalize with status and optional `promoted_commit`                                                       |
+| `POST /repos/:repo/episodes/:id/links`                | Link to another episode with a relation                                                                   |
+| `GET  /repos/:repo/episodes`                          | Query episodes (filter params: model_id, status, parent_commit, …)                                        |
+| `POST /repos/:repo/representations/:object_id/:layer` | Upsert a semantic representation                                                                          |
+| `GET  /repos/:repo/representations/:object_id/:layer` | Read a semantic representation                                                                            |
+| `POST /repos/:repo/git/import`                        | One-shot: ingest a Git URL or a local bare repo path                                                      |
+| `POST /repos/:repo/git/export`                        | One-shot: emit a linear branch to a Git URL or bare repo path                                             |
+| `POST /repos/:repo/query`                             | Read-only SQL passthrough (operator scope only)                                                           |
+| `GET  /healthz`                                       | Liveness                                                                                                  |
 
 ### 4.2 Auth Model
 
@@ -198,6 +201,7 @@ Request-scoped logger (request id from `X-Request-Id` or generated, structured j
 ### 4.4 Error Model
 
 Errors are JSON: `{ error: { code: "ref_cas_failed", message: "...", details: {...} } }`. Codes are stable strings. HTTP status mirrors:
+
 - `400` invalid input (bad object kind, malformed ref name)
 - `401` no token
 - `403` token lacks scope
@@ -268,13 +272,14 @@ Files outside the supported language set are still tracked as blobs but get no s
 ### 6.2 Symbol Table and Reference Resolution
 
 Per language, Sharp extracts:
+
 - File path and detected language.
 - AST in a normalized JSON form (Tree-sitter's S-expression flattened to `{kind, range, children}`).
 - Top-level symbols with their kind (`function`, `class`, `interface`, `struct`, `trait`, `module`, `const`).
 - Function ranges (byte ranges in the source; for diff localization).
 - Symbol references — every `Identifier`/`PathSegment` resolved to a defining symbol when possible.
 
-Reference resolution is intentionally shallow in v1: lexical-scope walking plus import/use following. Full semantic analysis (type-driven overload resolution, generic instantiation tracking) is post-v1; we shell out to `tsc`/`cargo check` for the verification gate so v1 doesn't need to reimplement those layers.
+Reference resolution is intentionally shallow in v1: lexical-scope walking plus import/use following. Full semantic analysis (type-driven overload resolution, generic instantiation tracking) is post-v1; users who need that level of correctness gate it through a `pre-merge` hook (e.g., the stock `examples/hooks/tsc-noemit.ts`). Sharp's merge engine itself stays language-toolchain-free.
 
 ### 6.3 Storage and Cache Lifecycle
 
@@ -296,6 +301,7 @@ Inputs: three trees (base, branch_a, branch_b). For each path:
    - Otherwise → conflict (v1 does not text-merge unsupported languages).
 
 The AST-level merge:
+
 - Match nodes between base, A, B by structural identity (kind + scoped name) plus a stable-id heuristic for anonymous nodes.
 - For each matched node:
   - If A and B both modified and the modifications are non-overlapping (different child subtrees) → take both.
@@ -303,17 +309,57 @@ The AST-level merge:
 - Renames detected at the symbol-table level: a symbol present in base + B with the same name and present in A under a different name (with body similarity above threshold) is treated as a rename. References to the old name in B-side files are rewritten to the new name during merge — this is the move that converts the canonical `clean_wrong` cross-file-rename scenario into `clean_ok`.
 - File-level renames (path move + content edit) are reconstructed by matching tree entries by content-hash and moderate-similarity body comparison.
 
-The output of Tier 1 is a *set* of candidate merge trees (typically one, sometimes more when rename detection has multiple plausible interpretations).
+The output of Tier 1 is a _set_ of candidate merge trees (typically one, sometimes more when rename detection has multiple plausible interpretations).
 
-### 7.2 Verification Gate
+### 7.2 Intrinsic Verification
 
-Every Tier 1 candidate must pass before being emitted as a successful merge. Composed of:
+Every Tier 1 candidate must pass Sharp's **intrinsic structural verification** before being emitted as a candidate merge tree. This is the layer Sharp owns directly:
 
-1. **Structural validity** — every modified file parses (Tree-sitter), symbol references resolve in the new tree, imports point at things that exist, function arities match call sites at the call-site level.
-2. **Compiler check** — Sharp materializes the candidate tree to a tmpdir and shells out to `tsc --noEmit` (TypeScript) or `cargo check` (Rust). Toolchain versions are recorded on the merge record so reproducibility holds.
-3. **Future: control-flow integrity.** Out of scope for v1; tracked in `research.md` §2.
+- Every modified file parses cleanly (Tree-sitter).
+- Symbol references resolve against the merged symbol table.
+- Function arities match call sites at the call-site level.
+- Imports / `use` declarations point at symbols that exist in the merged tree.
+- Cross-file rename propagation, when performed, leaves no dangling references to the renamed-away identifier.
 
-A candidate that fails structural validity is dropped silently. A candidate that fails the compiler check is dropped with the compiler errors attached to the dilemma payload (in case all candidates fail, the dilemma surfaces these). Candidates that pass continue to Tier 2.
+A candidate that fails any intrinsic check is dropped. If only one candidate exists and it fails, Sharp escalates directly to Tier 3 with the failures attached.
+
+**Sharp's merge engine deliberately does not shell out to language toolchains.** Coupling intrinsic merge correctness to `tsc` or `cargo` versions ties the engine's contract to tools it does not own — an antipattern. Toolchain-specific checks are layered on through the hooks system (§7a below); stock examples for `tsc --noEmit` and `cargo check` are shipped, but nothing in the merge engine depends on them.
+
+Future work: control-flow graph analysis (research.md §2) catches a further class of merge breakages and would slot into the intrinsic verification layer; v1 stops at Tree-sitter parse + symbol resolution.
+
+### 7a. Hooks (Decoupled Toolchain Integration)
+
+Sharp's merge engine is intrinsic-only by design. Anything that involves a language toolchain, project layout, or operator policy is layered on through **hooks**, modeled on Git's hooks: per-repository or per-workspace executable scripts triggered at lifecycle events.
+
+**Why hooks instead of a built-in compiler step.** Coupling the merge engine to `tsc`/`cargo` would make Sharp's contract dependent on toolchain versions, install layouts, monorepo conventions, and per-project tsconfig/cargo settings — none of which Sharp can reasonably own. Hooks delegate that variance to the user, while keeping Sharp's intrinsic contract portable.
+
+**Events.**
+
+| Event         | When it fires                                                               | Veto? |
+| ------------- | --------------------------------------------------------------------------- | ----- |
+| `pre-commit`  | After staging is finalized, before the commit is created                    | Yes   |
+| `post-commit` | After a commit has been created and the ref advanced                        | No    |
+| `pre-merge`   | For each Tier 1 candidate that passes intrinsic verification, before Tier 2 | Yes   |
+| `post-merge`  | After a successful merge                                                    | No    |
+| `pre-push`    | Before client → server push                                                 | Yes   |
+| `pre-receive` | Server-side, before accepting a pushed ref update                           | Yes   |
+
+**Layout.**
+
+- Per-workspace hooks live in `.sharp/hooks/<event>/` (multiple hooks per event allowed; executed in lex order).
+- Server-side hooks live in the repo's server-side configuration (a `repo_hooks(repo_id, event, path, enabled)` table).
+- Stock example hooks ship under `examples/hooks/` — `tsc-noemit.ts`, `cargo-check.ts`, `prettier-check.ts`. Users opt in by symlinking or copying.
+
+**Execution model.**
+
+- Each hook receives context as JSON on stdin (event name, repo, candidate tree path on disk for `pre-merge`, paths-changed list for `pre-commit`, etc.).
+- A non-zero exit code is a veto where the event supports veto (table above). Stdout/stderr are captured and surfaced in the dilemma payload (for `pre-merge` failures) or the user-facing error message (for `pre-commit` / `pre-push` failures).
+- Wall-clock timeout default: 60s per hook, configurable via `SHARP_HOOK_TIMEOUT_MS`.
+- Hooks run with the same pinned-environment philosophy as the test harness's lane runners — no developer-config bleed-through, deterministic env vars.
+
+**Pre-merge integration.** Tier 1 produces N candidate trees. Sharp's intrinsic verification drops invalid candidates. The remaining candidates are passed through every installed `pre-merge` hook in lex order; any veto drops that candidate. Whatever survives goes to Tier 2.
+
+The `tsc --noEmit` example hook (`examples/hooks/tsc-noemit.ts`) is what the test corpus's clean*wrong scenarios will rely on in CI to demonstrate Sharp converting them to clean_ok — but it is the \_user's* hook on the _test fixture's_ `.sharp/hooks/` directory, not part of Sharp's merge engine.
 
 ### 7.3 Tier 2 — Automatic Downstream Oracle
 
@@ -364,6 +410,7 @@ sharp merge --resolve <candidate-id>     # operator override after Tier 3
 ```
 
 Exit codes:
+
 - `0` — clean merge produced; HEAD's branch advanced atomically.
 - `1` — dilemma escalated; `.sharp/MERGE_DILEMMA.json` written; HEAD unchanged.
 - `2` — error (network, server, internal bug).
@@ -429,7 +476,7 @@ This is enforced by the **Git export round-trip** test in v1-plan §3: 10 repres
 Where most of the implementation work sits. Three object kinds with subtle serialization rules:
 
 - **Blob** — payload is the file contents verbatim. Header is `blob <size>\0`. Trivial.
-- **Tree** — entries sorted with the famous "directory sort" quirk: entry names are sorted bytewise *as if every directory entry had a trailing `/`* (so `foo` sorts after `foo.txt` if `foo` is a directory). Modes are exact strings: `100644`, `100755`, `120000`, `160000`, `40000` (no leading zero on directory mode!). Each entry: `<mode> <name>\0<20-byte-binary-sha>`.
+- **Tree** — entries sorted with the famous "directory sort" quirk: entry names are sorted bytewise _as if every directory entry had a trailing `/`_ (so `foo` sorts after `foo.txt` if `foo` is a directory). Modes are exact strings: `100644`, `100755`, `120000`, `160000`, `40000` (no leading zero on directory mode!). Each entry: `<mode> <name>\0<20-byte-binary-sha>`.
 - **Commit** — header lines: `tree <hex>`, `parent <hex>` (zero or more, in original order), `author <name> <email> <unix-ts> <tz>`, `committer <...>`, optional `gpgsig <pem-block>` and other extension headers, blank line, message. Trailing newline matters. UTF-8 by default; `encoding <charset>` header for non-UTF-8.
 
 A small TypeScript module (`apps/server/git/canonical.ts`) handles encode/decode of all three, with vitest unit tests covering edge cases (empty tree, multi-parent commit, commit with unicode message, signed commit, tree with submodule entry).
@@ -464,6 +511,7 @@ await ep.finish({ status: 'completed', promoted_commit: '<hex>' });
 ```
 
 Design notes:
+
 - Inline jsonb payloads are detected by `JSON.stringify(value).length < 64KB`; everything else is stored as a CAS object and `content_ref` is set. The library handles routing transparently.
 - `appendArtifact` is fire-and-await; no batching in v1 (batching is a perf optimization for later).
 - `openEpisode` is the only operation that requires a parent commit; the rest of the lifecycle does not.
@@ -472,7 +520,7 @@ Design notes:
 
 ```typescript
 const replayed = await ep.replay({
-  model_id: 'claude-opus-4-8',          // override one or more provenance fields
+  model_id: 'claude-opus-4-8', // override one or more provenance fields
   harness_version: '0.2.0',
 });
 ```
@@ -496,20 +544,24 @@ Harnesses running fan-out attempts call `episode.linkSibling(otherEpisodeId)` fo
 The three queries v1 must answer cheaply (v1-plan §6):
 
 - **"all episodes that touched file X"** —
+
   ```sql
   select e.* from episodes e
   join commit_paths cp on cp.commit_id = e.promoted_commit and cp.repo_id = e.repo_id
   where cp.repo_id = $1 and cp.path = $2;
   ```
+
   Backed by `commit_paths(repo_id, path)`. Fast.
 
 - **"all failed siblings of commit Y"** —
+
   ```sql
   select sib.* from episodes winner
   join episode_links el on el.to_episode = winner.id and el.relation = 'sibling'
   join episodes sib on sib.id = el.from_episode
   where winner.repo_id = $1 and winner.promoted_commit = $2 and sib.status in ('failed','abandoned');
   ```
+
   Backed by `episodes(promoted_commit)` and the `episode_links` PK.
 
 - **"all episodes using model Z, with success rate by harness version"** —
@@ -563,14 +615,14 @@ All operator commands require a token with `operator` scope.
 
 Single binary built with `bun build --compile`. Configuration via env vars (matches superfield/template):
 
-| Env var                   | Purpose                                        |
-| ------------------------- | ---------------------------------------------- |
-| `SHARP_DSN`               | Postgres DSN                                   |
-| `SHARP_PORT`              | HTTP listen port (default `5174`)              |
-| `SHARP_DEFAULT_HASH`      | `sha1` (default) or `sha256`                   |
-| `SHARP_LOG_LEVEL`         | `info` / `debug`                               |
-| `SHARP_AUTH_DISABLED`     | `1` to disable auth (dev only; never in prod)  |
-| `SHARP_MIGRATE_ON_BOOT`   | `1` to run migrations on startup (default `1`) |
+| Env var                 | Purpose                                        |
+| ----------------------- | ---------------------------------------------- |
+| `SHARP_DSN`             | Postgres DSN                                   |
+| `SHARP_PORT`            | HTTP listen port (default `5174`)              |
+| `SHARP_DEFAULT_HASH`    | `sha1` (default) or `sha256`                   |
+| `SHARP_LOG_LEVEL`       | `info` / `debug`                               |
+| `SHARP_AUTH_DISABLED`   | `1` to disable auth (dev only; never in prod)  |
+| `SHARP_MIGRATE_ON_BOOT` | `1` to run migrations on startup (default `1`) |
 
 Server startup sequence: connect to PG, run pending migrations, listen on PORT.
 
@@ -595,7 +647,7 @@ A single Bun script (`apps/server/migrate.ts`) reads `apps/server/migrations/*.s
 - **Structured JSON logs** to stdout. Fields: `ts`, `level`, `request_id`, `repo`, `route`, `latency_ms`, `outcome`, plus operation-specific context.
 - **Slow-query log** — any query > 250ms emits a warn-level log with the SQL text (parameterized; values sanitized) and EXPLAIN output. Off by default in production via `SHARP_SLOW_QUERY_MS=...`.
 - **Health endpoints** — `GET /healthz` (liveness, returns `{ ok: true, version: ... }`), `GET /readyz` (DB pingable; migrations applied).
-- **Metrics** — Prometheus-style `/metrics` endpoint with request count/latency histograms by route, episode-write throughput, ref CAS retry counter, slow-query counter. Out of scope for v1 *if* it doesn't fit the time budget; in scope if it does.
+- **Metrics** — Prometheus-style `/metrics` endpoint with request count/latency histograms by route, episode-write throughput, ref CAS retry counter, slow-query counter. Out of scope for v1 _if_ it doesn't fit the time budget; in scope if it does.
 
 ## 14. Test Strategy Beyond the Corpus
 
@@ -604,7 +656,7 @@ A single Bun script (`apps/server/migrate.ts`) reads `apps/server/migrations/*.s
 The current Sharp lane in `tests/harness/lanes/sharp/index.ts` returns `error` unconditionally. Replacement happens in two steps:
 
 1. **Lane-only Sharp.** A Sharp client/server combo that performs `init / commit base / branch + commit branch_a / branch + commit branch_b / merge`. Initially the merge is a thin wrapper around `git merge` so the Sharp lane proves the plumbing without claiming any semantic improvement. This lights up `--only-sharp` mode for the corpus.
-2. **Real merge engine.** Tier 1 + verification gate land first (covers most fixture wins). Tier 2 oracle and Tier 3 dilemma follow. Each green scenario in the corpus is a release-note moment.
+2. **Real merge engine.** Tier 1 + intrinsic verification land first. Hooks system lands alongside, and the seed-corpus fixtures install `examples/hooks/tsc-noemit.ts` and `examples/hooks/cargo-check.ts` into their `.sharp/hooks/pre-merge/` directories — that's how the corpus's `clean_wrong` scenarios convert to `clean_ok`. Tier 2 oracle and Tier 3 dilemma follow. Each green scenario is a release-note moment.
 
 ### 14.2 Unit Tests
 
@@ -653,22 +705,22 @@ Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open
 ### Phase 3 (Weeks 9–12) — Semantic Merge and Git Interop
 
 - Tree-sitter integration for TypeScript and Rust; representations storage.
-- Tier 1 deterministic merge + verification gate. The corpus's `clean_wrong` scenarios should flip green here.
+- Tier 1 deterministic merge + intrinsic structural verification + hooks system (with stock `examples/hooks/`). The corpus's `clean_wrong` scenarios flip green via fixture-installed `pre-merge` hooks running `tsc`/`cargo check`.
 - Tier 2 oracle, Tier 3 dilemma. Most remaining `conflict` scenarios flip green.
 - `sharp git import` and `sharp git export`. The 10-repo round-trip suite passes.
 - **Done =** the full corpus (`bun run test:differential`) reaches its target outcomes. The two `dilemma` scenarios (delete-then-edit) report `dilemma`; everything else reports `clean_ok`. CI's differential workflow flips from RED to GREEN.
 
 ## 16. Risks and Mitigations
 
-| Risk                                                                                        | Mitigation                                                                                                  |
-| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Tree-sitter rename detection mis-fires and Sharp emits wrong merges                         | Verification gate catches anything that fails to compile; corpus catches semantic regressions per fixture     |
-| Postgres-as-store fails performance thresholds                                              | v1-plan §6 success criterion includes "or pivot blob storage to external CAS with documented migration path" |
-| Git canonical-byte preservation has subtle bugs (signed commits, unicode messages)          | The 10-repo round-trip suite (§14.4) bit-compares SHAs — any drift is caught                                  |
-| Tier 2 oracle is too aggressive, picks wrong candidate from oracle branches                 | Rare in practice (most cases land at Tier 1); when it happens, gate failure on the "wrong" candidate dropping it |
-| Episode storage growth under high fan-out                                                   | CAS dedup of artifact payloads; retention policy is research-track but the storage primitives don't preclude it |
-| Schema migration applied incorrectly in production                                          | Migrations run in a transaction; failed migrations roll back; `SHARP_MIGRATE_ON_BOOT=0` lets operators run manually |
-| Auth model too simple for some deployments                                                  | Bearer tokens + scopes are the minimum; OAuth/OIDC integration is post-v1                                     |
+| Risk                                                                               | Mitigation                                                                                                          |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Tree-sitter rename detection mis-fires and Sharp emits wrong merges                | Verification gate catches anything that fails to compile; corpus catches semantic regressions per fixture           |
+| Postgres-as-store fails performance thresholds                                     | v1-plan §6 success criterion includes "or pivot blob storage to external CAS with documented migration path"        |
+| Git canonical-byte preservation has subtle bugs (signed commits, unicode messages) | The 10-repo round-trip suite (§14.4) bit-compares SHAs — any drift is caught                                        |
+| Tier 2 oracle is too aggressive, picks wrong candidate from oracle branches        | Rare in practice (most cases land at Tier 1); when it happens, gate failure on the "wrong" candidate dropping it    |
+| Episode storage growth under high fan-out                                          | CAS dedup of artifact payloads; retention policy is research-track but the storage primitives don't preclude it     |
+| Schema migration applied incorrectly in production                                 | Migrations run in a transaction; failed migrations roll back; `SHARP_MIGRATE_ON_BOOT=0` lets operators run manually |
+| Auth model too simple for some deployments                                         | Bearer tokens + scopes are the minimum; OAuth/OIDC integration is post-v1                                           |
 
 ## 17. Out of Scope
 
