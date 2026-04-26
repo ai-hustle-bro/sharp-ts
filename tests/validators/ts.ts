@@ -5,9 +5,15 @@
  *
  * Used by fixtures that set `validator: ts` in meta.yaml. Custom fixtures
  * can write their own `validator.ts` and reference it via a relative path.
+ *
+ * Resolution order for `tsc`:
+ *   1. ./node_modules/.bin/tsc in cwd (fixture-local install)
+ *   2. ../../node_modules/.bin/tsc relative to this script (workspace root)
+ *   3. PATH lookup (system-wide)
  */
 import { existsSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
 
 if (!existsSync('tsconfig.json')) {
   writeFileSync(
@@ -32,9 +38,13 @@ if (!existsSync('tsconfig.json')) {
   );
 }
 
-const result = spawnSync('bun', ['--bun', 'tsc', '--noEmit'], {
-  stdio: 'inherit',
-  env: { ...process.env, NO_COLOR: '1' },
-});
+function findTsc(): string {
+  const local = resolve(process.cwd(), 'node_modules/.bin/tsc');
+  if (existsSync(local)) return local;
+  const workspace = resolve(import.meta.dirname, '..', '..', 'node_modules', '.bin', 'tsc');
+  if (existsSync(workspace)) return workspace;
+  return 'tsc';
+}
 
+const result = spawnSync(findTsc(), ['--noEmit'], { stdio: 'inherit' });
 process.exit(result.status ?? 1);

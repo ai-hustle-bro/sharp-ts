@@ -20,6 +20,9 @@ import { loadAllScenarios, SCENARIOS_ROOT } from './fixture/loader';
 import { runGitLane } from './lanes/git';
 import { runSharpLane, teardownSharpLane } from './lanes/sharp';
 import { dockerAvailable, startPostgres, type PgContainer } from './pg-container';
+import { startServer, type ServerHandle } from '../../apps/server/src/server';
+import { issueToken } from '../../apps/server/src/auth';
+import { SharpClient } from '../../apps/client/src';
 import { classify, pass } from './classify';
 import {
   printContingency,
@@ -107,10 +110,17 @@ function matchesFilter(scenario: Scenario, filter?: string): boolean {
   return scenario.id.includes(filter);
 }
 
+interface SharpHarness {
+  server: ServerHandle;
+  /** Per-scenario client factory: each scenario gets its own repo namespace. */
+  clientFor: (repoName: string) => Promise<SharpClient>;
+  unavailableReason?: string;
+}
+
 async function runScenario(
   scenario: Scenario,
   flags: CliFlags,
-  pgUrl: string | undefined,
+  sharpHarness: SharpHarness | undefined,
 ): Promise<ScenarioResult> {
   const skippedResult = (reason: string): LaneResult => ({
     outcome: 'error',
@@ -132,8 +142,14 @@ async function runScenario(
 
       if (flags.onlyGit) {
         sharpResult = skippedResult('skipped (--only-git)');
+      } else if (!sharpHarness) {
+        sharpResult = skippedResult('sharp harness unavailable (no docker?)');
+      } else if (sharpHarness.unavailableReason) {
+        sharpResult = skippedResult(sharpHarness.unavailableReason);
       } else {
-        sharpResult = await runSharpLane(scenario, workdir, { pgUrl });
+        const repoName = scenario.id.replaceAll('/', '__');
+        const client = await sharpHarness.clientFor(repoName);
+        sharpResult = await runSharpLane(scenario, workdir, { client });
         sharpResult = await classify(scenario, sharpResult);
       }
 
@@ -167,21 +183,47 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  // Start a Postgres container for the run if Sharp lane is active and
-  // docker is available. SHARP_TEST_PG_DSN overrides this and makes the
-  // runner reuse an externally-managed Postgres instead. The container
-  // is stopped at the end of the run, regardless of pass/fail.
+  // Start a Postgres container + Sharp server for the run if Sharp lane is
+  // active and docker is available. Stopped at the end of the run.
   let pgContainer: PgContainer | undefined;
+  let sharpHarness: SharpHarness | undefined;
   let pgUrl: string | undefined = process.env.SHARP_TEST_PG_DSN;
-  if (!pgUrl && !flags.onlyGit) {
-    if (dockerAvailable()) {
-      process.stdout.write('Starting ephemeral postgres:16 for the Sharp lane...\n');
-      pgContainer = await startPostgres();
-      pgUrl = pgContainer.url;
-    } else {
-      process.stdout.write(
-        '(docker unavailable — Sharp lane will record `error` for every scenario; set --only-git to skip)\n',
-      );
+
+  if (!flags.onlyGit) {
+    if (!pgUrl) {
+      if (dockerAvailable()) {
+        process.stdout.write('Starting ephemeral postgres:16 for the Sharp lane...\n');
+        pgContainer = await startPostgres();
+        pgUrl = pgContainer.url;
+      } else {
+        sharpHarness = {
+          server: undefined as never,
+          clientFor: () => Promise.reject(new Error('unreachable')),
+          unavailableReason: 'docker unavailable; Sharp lane disabled',
+        };
+        process.stdout.write(
+          '(docker unavailable — Sharp lane will record `error` for every scenario; set --only-git to skip)\n',
+        );
+      }
+    }
+    if (pgUrl && !sharpHarness) {
+      process.stdout.write('Starting Sharp server...\n');
+      const server = await startServer({
+        dsn: pgUrl,
+        port: 0,
+        migrate: true,
+        allowRawSha1: true,
+      });
+      const token = (await issueToken(server.sql, { principal: 'harness', scope: 'operator' }))
+        .token;
+      sharpHarness = {
+        server,
+        clientFor: async (repoName: string) => {
+          const client = new SharpClient({ url: server.url, token, repo: repoName });
+          await client.ensureRepo();
+          return client;
+        },
+      };
     }
   }
 
@@ -193,7 +235,7 @@ async function main(): Promise<number> {
   let failuresRoot: string | undefined;
 
   for (const scenario of scenarios) {
-    const r = await runScenario(scenario, flags, pgUrl);
+    const r = await runScenario(scenario, flags, sharpHarness);
     results.push(r);
     printScenarioLine(r);
     if (!r.pass) {
@@ -213,6 +255,7 @@ async function main(): Promise<number> {
   if (flags.jsonPath) await writeJsonReport(flags.jsonPath, run);
 
   await teardownSharpLane();
+  if (sharpHarness?.server) await sharpHarness.server.stop();
   if (pgContainer) await pgContainer.stop();
 
   return results.every((r) => r.pass) ? 0 : 1;
