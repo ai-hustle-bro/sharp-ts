@@ -137,6 +137,62 @@ Each lane produces one of four outcomes per scenario:
 
 The corpus is built around two failure modes for `git`: `conflict` (visible failure, requires a human) and `clean_wrong` (silent failure, often shipped to production). Sharp's job is to convert as many of these as possible into `clean_ok`.
 
+### 6.1 Acceptable-but-Not-Unique Merges
+
+Some merges have more than one defensibly correct outcome — multiple legal orderings of imports, different placements of a newly-added function, alternative formulations of the same refactor. A single `expected/` tree is the wrong primitive for these scenarios, and falling back to "any tree the validator accepts" is too permissive (it can't distinguish a *better* merge from a merely-passing one). The harness therefore supports two complementary mechanisms:
+
+#### Scoring
+
+Scenarios may declare a **scorer** instead of (or alongside) `expected/`. A scorer is a script that takes the merged tree and emits a numeric score plus a category. Examples:
+
+* Number of preserved logical hunks from each parent.
+* AST-level edit distance to a reference resolution.
+* Conformance to the project's formatter (`cargo fmt --check`, `prettier --check`).
+* Number of redundant or dead nodes introduced.
+
+`meta.yaml` declares the scoring contract:
+
+```yaml
+scoring:
+  scorer: scorer.sh
+  min_acceptable: 0.6              # below this is treated as clean_wrong
+  target_score: 0.9                # Sharp must meet or exceed this for clean_ok
+  weight:
+    hunk_preservation: 0.5
+    ast_distance: 0.3
+    format_conformance: 0.2
+```
+
+Scoring lets the harness rank lanes against each other on the same scenario: if `git`'s clean merge scores 0.4 and Sharp's scores 0.85, that's a quantified win even when both technically "pass" a validator.
+
+#### Third-Branch Tie-Break (Downstream Oracle)
+
+When a scenario reduces from real history, we often have a **third branch** representing how development actually continued *after* the merge — fixes applied to a bad merge, follow-up commits that reveal what the correct merge should have been, or a sibling PR that captured the right answer.
+
+The harness lets a scenario declare `branch_c/` as a **downstream oracle**:
+
+```
+tests/scenarios/refactor/rename_with_late_callsite/
+├── meta.yaml
+├── base/
+├── branch_a/
+├── branch_b/
+├── branch_c/         # downstream evolution; not part of the merge inputs
+└── ...
+```
+
+`branch_c/` is *not* a merge input. It is treated as additional ground truth. The classification rules are:
+
+* If the lane's merged tree, when then 3-way-merged with `branch_c` against `branch_a`, produces zero conflicts and a clean result — strong evidence the merge was correct relative to how the code actually evolved.
+* If merging the lane's output with `branch_c` produces conflicts that are *not present* when merging `expected/` with `branch_c`, the lane's merge is downgraded toward `clean_wrong`.
+* When two candidate merges both score well on the scorer, the one that better composes with `branch_c` wins.
+
+This mechanism is especially valuable when mining real-world conflicts (Phase 4): a "bad merge" commit and its fix-up commit naturally provide `branch_a / branch_b → bad_merged`, and the fix-up provides `branch_c`. The corpus learns from how humans actually corrected the merge, without a fixture author having to hand-author the canonical resolution.
+
+#### Combining the two
+
+Scoring and third-branch tie-break are independent and can be combined. A scenario may declare both: the scorer produces a candidate ranking, and `branch_c` breaks ties or downgrades scores when downstream composition fails. `expected/` remains the simplest primitive and stays available for scenarios with a single canonical resolution.
+
 ## 7. Test Runner Mechanics
 
 ### Isolation
@@ -163,10 +219,12 @@ The Sharp lane has no remote in the GitHub sense at all; the ephemeral Sharp ser
 
 * **Git binary**: the user's installed `git`. The harness records `git --version` in the report so results are reproducible against a stated baseline.
 * **Sharp binary**: built from the current working tree at the start of each harness run.
-* **Postgres**: required for the Sharp lane. Two supported modes:
-  1. **Local Postgres** running on `localhost`, with a per-scenario schema. Connection string read from `SHARP_TEST_PG_DSN`.
-  2. **Ephemeral Postgres via `pg_tmp`** (or equivalent) when `SHARP_TEST_PG_DSN` is unset. This keeps CI hermetic and developer setup minimal.
-* No Docker requirement for the default path. Docker is optional for fully sandboxed CI runs.
+* **Postgres**: required for the Sharp lane. We adopt the **container-based pattern already in use across superfield repos** (see `superfield/template/docker-compose.yml` and `superfield/template/.github/workflows/meta-pg-container-harness.yml`):
+  1. **Local development** — `postgres:16-alpine` via `docker compose`, with a healthcheck and a per-scenario schema created/dropped by the harness against the long-running container.
+  2. **CI** — same `postgres:16-alpine` image, on the self-hosted `ci-runner` runner pattern. A meta sanity-check workflow (mirroring `meta-pg-container-harness`) validates the PG deployment path before the differential suite runs, so a broken PG harness fails fast and visibly rather than corrupting suite results.
+  3. **Connection string** — `SHARP_TEST_PG_DSN` is honored if set (developer override); otherwise the harness brings up the default container itself.
+
+  No `pg_tmp`, no two-mode complexity. The superfield-wide pattern is the path of least resistance and the team already knows how to debug it.
 
 ### Per-scenario sequence
 
@@ -184,6 +242,10 @@ The scenario passes overall if Sharp's outcome matches the scenario's `expected_
 ## 8. Initial Corpus Categories
 
 The first wave of scenarios targets the well-known weak spots of three-way text merge. Each category gets at least 5 scenarios at corpus seed, growing from there.
+
+**Languages.** The seed corpus covers **TypeScript** and **Rust**, the two languages superfield uses internally. Every category below has at least one TypeScript scenario and one Rust scenario before the corpus is considered complete for that category. Other languages (Python, Go) can be added later but are not in the seed.
+
+The two-language requirement is deliberate: it keeps the semantic layer honest (no accidental Python-shaped or single-language assumptions) and matches the stack we will ship Sharp into. TypeScript exercises module/import structure, type narrowing, structural-typing renames, and the JSX/TSX tree quirks Tree-sitter handles. Rust exercises ownership-affecting refactors, trait-impl reorganization, `use` rewrites, and macro boundaries.
 
 | Category          | Description                                                                  | Why git fails                                                          |
 | ----------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
@@ -258,8 +320,13 @@ Implementation language for the harness is open — Python is the path-of-least-
 
 ## 13. Open Questions
 
-* **Postgres provisioning in CI.** `pg_tmp` works on Linux/macOS but is one more dependency. Alternative: assume a service container. Decision deferred to harness implementation.
-* **Multi-language coverage in the seed corpus.** Initial bias is Python (cheapest fixtures). Go, Rust, and TypeScript scenarios should land before Phase 3 to make sure the semantic layer isn't accidentally Python-shaped.
-* **Validator language.** `validator.sh` is the lowest-common-denominator. Some scenarios will want an in-language validator (`pytest -q`, `cargo test`, `go test ./...`); the harness should provide stock wrappers so each fixture doesn't reinvent them.
-* **"Acceptable but not unique" merges.** When more than one tree is a correct merge, `expected/` is the wrong primitive. Either commit to validators-only for those scenarios, or introduce an `accepted/` directory with multiple candidate trees. Defer until a real scenario forces the choice.
-* **Mining real-world conflicts (Phase 4) without polluting the corpus with project-specific noise.** Need a reduction methodology before scale-up.
+* **Validator wrappers per language.** TypeScript scenarios will commonly want `bun test` or `vitest run`; Rust scenarios will want `cargo test` or `cargo build`. The harness should ship stock wrapper scripts (`validators/ts.sh`, `validators/rust.sh`) so each fixture doesn't reinvent them, while `validator.sh` remains the escape hatch for unusual cases.
+* **Scorer reuse.** Several scoring axes (AST edit distance, hunk preservation, formatter conformance) will recur across many scenarios. Provide a small library of stock scorers and allow `meta.yaml` to compose them, so most fixtures don't need a hand-written `scorer.sh`.
+* **Third-branch oracle authoring.** When fixtures are reduced from real OSS history, automating the extraction of `branch_c` from follow-up commits (`git log --merges` + revert/fixup detection) is the unlock for Phase 4 corpus growth. Tooling for this lives outside the harness proper but is on the critical path.
+* **Mining real-world conflicts (Phase 4) without polluting the corpus with project-specific noise.** Need a reduction methodology — likely some combination of dependency stripping, name anonymization, and minimum-failing-subset selection — before scale-up.
+
+### Resolved (recorded for posterity)
+
+* **Postgres provisioning** — adopt the superfield-wide `postgres:16-alpine` + docker compose pattern (§7), with the meta sanity-check workflow used in `template`. No `pg_tmp`, no two-mode fork.
+* **Seed-corpus languages** — TypeScript and Rust, matching the superfield internal stack (§8).
+* **Acceptable-but-not-unique merges** — scoring and downstream-oracle (`branch_c`) tie-breaking, both first-class in `meta.yaml` (§6.1).
