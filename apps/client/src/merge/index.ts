@@ -201,7 +201,21 @@ async function tokenize(language: 'ts' | 'rust', src: string): Promise<string> {
   const root = (await parseFile(language, src)).root as unknown as AstNodeShape;
   const tokens: string[] = [];
   collectLeafTokens(root, tokens);
-  return tokens.join('\x00');
+  // Trailing-comma normalization: a `,` token immediately preceding a
+  // closing bracket (`)`, `]`, `}`, `>`) is syntactically optional in
+  // both TypeScript and Rust. Prettier-style reformatters add it; the
+  // original source may not. Drop these so a reformat-only diff that
+  // adds trailing commas is recognized as whitespace-equivalent.
+  return tokens
+    .filter((t, i) => {
+      if (t !== ',:,') return true;
+      const next = tokens[i + 1];
+      if (!next) return true;
+      const colon = next.indexOf(':');
+      const text = colon >= 0 ? next.slice(colon + 1) : next;
+      return !(text === ')' || text === ']' || text === '}' || text === '>');
+    })
+    .join('\x00');
 }
 
 /**
