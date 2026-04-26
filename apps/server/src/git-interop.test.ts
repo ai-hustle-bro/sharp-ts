@@ -87,6 +87,70 @@ describe.skipIf(skip)('sharp git import', () => {
     expect(Buffer.from(commit!.data).toString('utf8')).toMatch(/^tree [0-9a-f]+\n/);
   });
 
+  it('round-trip: import → export → bit-identical commit SHAs', async () => {
+    const { exportGitRepo } = await import('./git-interop');
+    // Build a 3-commit linear repo on disk.
+    const sourceRoot = await import('node:fs/promises').then((m) =>
+      m.mkdtemp(resolve(tmpdir(), 'sharp-roundtrip-src-')),
+    );
+    const sourcePath = resolve(sourceRoot, 'work');
+    spawnSync('git', ['init', '--quiet', '--initial-branch=main', sourcePath]);
+    const sourceShas: string[] = [];
+    for (let i = 1; i <= 3; i++) {
+      await import('node:fs/promises').then((m) =>
+        m.writeFile(resolve(sourcePath, `f${i}.txt`), `content ${i}\n`),
+      );
+      spawnSync('git', ['add', '-A'], { cwd: sourcePath });
+      spawnSync(
+        'git',
+        ['-c', 'user.name=Test', '-c', 'user.email=t@e.com', 'commit', '-q', '-m', `commit ${i}`],
+        { cwd: sourcePath },
+      );
+      const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: sourcePath, encoding: 'utf8' });
+      sourceShas.push(r.stdout.trim());
+    }
+
+    // Import into Sharp.
+    const repo = await createRepo(sql!, { name: `roundtrip_${Date.now()}` });
+    const importResult = await importGitRepo(sql!, { repo: repo.id, source: sourcePath });
+    expect(importResult.objectsImported).toBeGreaterThanOrEqual(3 * 2 + 3); // 3 blobs + ~3 trees + 3 commits
+
+    // Export to a fresh bare repo on disk.
+    const exportDest = await import('node:fs/promises').then((m) =>
+      m.mkdtemp(resolve(tmpdir(), 'sharp-roundtrip-dst-')),
+    );
+    const exportResult = await exportGitRepo(sql!, {
+      repo: repo.id,
+      branch: 'refs/heads/main',
+      destination: resolve(exportDest, 'exported.git'),
+    });
+    expect(exportResult.commitsExported).toBe(3);
+
+    // git rev-list against the exported repo must produce identical SHAs.
+    const revList = spawnSync(
+      'git',
+      [
+        '--git-dir',
+        resolve(exportDest, 'exported.git'),
+        'rev-list',
+        '--reverse',
+        'refs/heads/main',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(revList.status).toBe(0);
+    const exportedShas = revList.stdout.trim().split('\n');
+    expect(exportedShas).toEqual(sourceShas);
+
+    // Cleanup
+    await import('node:fs/promises').then((m) =>
+      m.rm(sourceRoot, { recursive: true, force: true }),
+    );
+    await import('node:fs/promises').then((m) =>
+      m.rm(exportDest, { recursive: true, force: true }),
+    );
+  });
+
   // Suppress unused-import warnings.
   void mkdir;
 });

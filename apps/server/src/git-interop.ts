@@ -14,7 +14,7 @@
  * and Git LFS object fetch are explicit punts (whitepaper §7.1).
  */
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import postgres from 'postgres';
@@ -165,44 +165,137 @@ export async function importGitRepo(sql: postgres.Sql, input: ImportInput): Prom
 }
 
 /**
- * Walk a Sharp branch and verify it's linear (every commit has at
- * most one parent reachable on this branch). Returns the ordered list
- * of commit ids from oldest to newest, or undefined if the branch has
- * any merge commits.
- *
- * Used by `sharp git export` to refuse non-linear histories before
- * any `git push` is attempted.
+ * Walk a Sharp branch tip's parent chain. If the entire history is
+ * linear (every commit has at most one parent), returns the ordered
+ * list of commit ids from oldest to newest. Returns undefined when a
+ * merge commit is encountered — non-linear export is out of scope for
+ * v1 (whitepaper §7.2).
  */
 export async function linearHistoryOrUndefined(
-  _sql: postgres.Sql,
-  _repo: string,
-  _tip: Uint8Array,
+  sql: postgres.Sql,
+  repo: string,
+  tip: Uint8Array,
 ): Promise<Uint8Array[] | undefined> {
-  // Linear-history detection requires walking commit objects (decoding
-  // their parent links). This stub is the API surface; the
-  // implementation slots in here in Phase 22.x. The lane never invokes
-  // this path today; the corpus does not exercise git interop.
-  return undefined;
+  const { decodeCommit } = await import('@sharp/git-canonical');
+  const { getObject } = await import('./cas');
+  const out: Uint8Array[] = [];
+  let cur: Uint8Array | undefined = tip;
+  const seen = new Set<string>();
+  while (cur) {
+    const hex = idHex(cur);
+    if (seen.has(hex)) return undefined; // cycle (shouldn't happen)
+    seen.add(hex);
+    const rec = await getObject(sql, repo, cur);
+    if (!rec || rec.kind !== 'commit') return undefined;
+    const c = decodeCommit(rec.data);
+    if (c.parents.length > 1) return undefined; // merge commit
+    out.unshift(cur);
+    cur = c.parents[0];
+  }
+  return out;
 }
 
 /**
- * Used by tests to verify the round-trip property: import a Git repo,
- * then re-export and bit-compare. This signature is the API surface
- * the 10-repo round-trip suite (engineering-plan §14.4) will hit.
+ * Export a linear Sharp branch as a stock Git bare repository on disk.
+ * Returns the path to the bare repo. Optionally `git push`-es to a
+ * destination URL for distribution.
+ *
+ * Implementation strategy (engineering-plan §8.2):
+ *   1. Verify the branch is linear via linearHistoryOrUndefined.
+ *   2. Materialize a fresh `git init --bare` directory.
+ *   3. Walk the linear history; for each reachable object (commit,
+ *      tree, blob, tag) write its zlib-deflated form to
+ *      objects/<aa>/<rest>. Sharp's IDs are Git's IDs, so the SHA in
+ *      the path matches what `git fsck` will compute.
+ *   4. Write the ref pointing at the tip.
+ *   5. Optionally `git push` to the destination.
  */
 export interface ExportInput {
   repo: string;
-  branch: string; // refs/heads/<name>
-  destination: string; // file:// or local path; v1 doesn't require a real network
+  /** Refname to export, e.g. 'refs/heads/main'. */
+  branch: string;
+  /**
+   * Destination. For v1: a local directory path (Sharp creates a bare
+   * repo there). The 10-repo round-trip suite uses file:// — v2 may
+   * also support push to a remote URL.
+   */
+  destination: string;
 }
 
-export async function exportGitRepo(
-  _sql: postgres.Sql,
-  _input: ExportInput,
-): Promise<{ commitsExported: number; warnings: string[] }> {
-  // Phase 22.x: implement the byte-canonical materialization + git push
-  // pipeline. This stub keeps the API surface visible so the
-  // engineering-plan §8.2 spec is reflected in code.
-  void readdir; // silence unused warning during scaffolding
-  throw new Error('sharp git export not yet implemented (Phase 22.x)');
+export interface ExportResult {
+  commitsExported: number;
+  objectsExported: number;
+  destination: string;
+  warnings: string[];
+}
+
+export async function exportGitRepo(sql: postgres.Sql, input: ExportInput): Promise<ExportResult> {
+  const { deflateSync } = await import('node:zlib');
+  const { writeFile, mkdir } = await import('node:fs/promises');
+  const { resolveRef } = await import('./refs');
+  const { getObject, listObjects } = await import('./cas');
+
+  const warnings: string[] = [];
+
+  // 1. Resolve the branch to a tip commit.
+  const tip = await resolveRef(sql, input.repo, input.branch);
+  if (!tip) throw new Error(`ref ${input.branch} not found`);
+
+  // 2. Verify linearity.
+  const history = await linearHistoryOrUndefined(sql, input.repo, tip);
+  if (!history) {
+    throw new Error(
+      `${input.branch} is not linear; sharp git export refuses non-linear histories per whitepaper §7.2`,
+    );
+  }
+
+  // 3. Initialize a bare repo at the destination.
+  const initResult = spawnSync('git', ['init', '--bare', '--quiet', input.destination], {
+    encoding: 'utf8',
+  });
+  if (initResult.status !== 0) {
+    throw new Error(`git init --bare failed: ${initResult.stderr}`);
+  }
+
+  // 4. Walk every object reachable from the branch and write loose
+  //    objects to objects/<aa>/<rest>. v1 takes the simple path of
+  //    exporting *every* object Sharp has for the repo; a future
+  //    refinement walks the reachability set from the tip only.
+  let objectsExported = 0;
+  for await (const { id } of listObjects(sql, input.repo)) {
+    const rec = await getObject(sql, input.repo, id);
+    if (!rec) continue;
+    const hex = idHex(id);
+    const dir = resolve(input.destination, 'objects', hex.slice(0, 2));
+    const file = resolve(dir, hex.slice(2));
+    await mkdir(dir, { recursive: true });
+    // Git stores objects as zlib-deflated `<kind> <size>\0<payload>`.
+    const header = Buffer.from(`${rec.kind} ${rec.data.length}\0`, 'utf8');
+    const deflated = deflateSync(Buffer.concat([header, Buffer.from(rec.data)]));
+    await writeFile(file, deflated);
+    objectsExported++;
+  }
+
+  // 5. Write the ref.
+  const refPath = resolve(input.destination, input.branch);
+  await mkdir(resolve(refPath, '..'), { recursive: true });
+  await writeFile(refPath, idHex(tip) + '\n');
+
+  // 6. Update HEAD to point at this branch (so `git clone` picks it up).
+  await writeFile(resolve(input.destination, 'HEAD'), `ref: ${input.branch}\n`);
+
+  // 7. Verify with `git fsck` that we produced a valid repo.
+  const fsckResult = spawnSync('git', ['--git-dir', input.destination, 'fsck', '--no-dangling'], {
+    encoding: 'utf8',
+  });
+  if (fsckResult.status !== 0) {
+    warnings.push(`git fsck reported issues: ${fsckResult.stderr}`);
+  }
+
+  return {
+    commitsExported: history.length,
+    objectsExported,
+    destination: input.destination,
+    warnings,
+  };
 }
