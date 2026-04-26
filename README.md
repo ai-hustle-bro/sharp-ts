@@ -14,10 +14,13 @@ Sharp is designed for the **transition** from human-authored software to lights-
 
 Sharp is explicitly **not** trying to be:
 
+* a Git client or Git server
+* a continuous bidirectional Git sync tool
 * a CI/CD system
 * a code review UI
-* a distributed peer-sync VCS with full Git wire-protocol compatibility
 * a cross-language semantic-merge engine in v1
+
+Sharp's relationship to Git is bounded and one-shot in each direction: **import** an existing Git repository to continue work inside Sharp, and **export** a completed linear branch back to a Git remote (GitHub, GitLab, etc.) for backup or sharing. There is no ongoing sync, no Git wire-protocol implementation beyond what is needed for those two operations, and no attempt to host or serve Git itself.
 
 Anything in this list is out of scope and will not be added under v1.
 
@@ -25,7 +28,7 @@ Anything in this list is out of scope and will not be added under v1.
 
 ## **1. Introduction**
 
-Sharp is a version control system designed for an era of agentic software development. Most existing VCS designs assume a human author at a working tree, negotiating branches and merges with other humans. Agent harnesses operate differently: they fan out many candidate changes, score them, and select outputs at machine speed, generating structured trace data that current systems either discard or shove into ad-hoc side stores. This shift will not happen overnight — human developers will continue to author, review, and audit code alongside agents for years — so Sharp is built for the long transition. It works as a real VCS for human teams *today* and exports linear history losslessly to Git remotes, while giving agent harnesses the database-native, semantically-aware, episode-rich substrate ad-hoc tools cannot. The Git-isomorphic core is not a compatibility shim; it is a load-bearing design choice for the transition era.
+Sharp is a version control system designed for an era of agentic software development. Most existing VCS designs assume a human author at a working tree, negotiating branches and merges with other humans. Agent harnesses operate differently: they fan out many candidate changes, score them, and select outputs at machine speed, generating structured trace data that current systems either discard or shove into ad-hoc side stores. This shift will not happen overnight — human developers will continue to author, review, and audit code alongside agents for years — so Sharp is built for the long transition. It works as a real VCS for human teams *today*, ingests existing Git repositories so work can continue inside Sharp, and exports completed linear branches back to Git remotes for backup and sharing — while giving agent harnesses the database-native, semantically-aware, episode-rich substrate ad-hoc tools cannot. The Git-compatible core is not a compatibility shim; it is a load-bearing design choice for the transition era.
 
 Sharp keeps the parts of Git that work — content-addressed objects, commits, refs, linear history, and remote interop — and changes the substrate. Repository state lives in PostgreSQL rather than on a filesystem; semantic representations of code are first-class queryable artifacts; and agent episodes are recorded as rich, structured metadata attached to the commits they produced. Humans and operators retain a Git-shaped CLI; agent harnesses get a library and HTTP API tuned to their workload.
 
@@ -33,11 +36,14 @@ Sharp keeps the parts of Git that work — content-addressed objects, commits, r
 
 ## **2. Design Principles**
 
-### **2.1 Git-Isomorphic Core**
+### **2.1 Git-Compatible Core**
 
-Sharp's object model is isomorphic to Git for linear history. The primitives are blob, tree, commit, and ref. A linear chain of Sharp commits maps one-to-one to a linear chain of Git commits, and is exportable to a standard Git remote without loss. This is a deliberate architectural choice: it protects adoption, preserves interoperability with existing tooling, and ensures that Sharp repositories are never trapped in a proprietary format.
+Sharp's object model uses the same primitives as Git: blob, tree, commit, and ref, hashed with Git's content-addressing hash (§4.0). This compatibility is asymmetric and bounded by the two real interop operations:
 
-The honest caveat: branching and merging beyond linear history are not guaranteed Git-isomorphic, and non-linear export is out of scope. Sharp's merge model is minimalist by design (see §2.6), and history shapes that exceed what that model produces are not round-trippable through Git.
+* **Import** preserves the full Git object graph as ingested, including multi-parent merge commits, annotated tags, and signed-commit byte sequences. Sharp does not flatten history on the way in — that would discard information needed for blame, bisect, and audit.
+* **Export** is linear-only. A completed linear Sharp branch projects to byte-identical Git objects (correct tree sort, modes, and commit headers) so that exported commits land on a Git remote with stable, recomputable SHAs. Branches with internal merges are not exported — they either flatten on the way out or are refused.
+
+This compatibility protects adoption (existing repos come in; finished work goes out for backup or sharing) and ensures Sharp repositories are never trapped in a proprietary format. It is not a substrate for ongoing bidirectional sync, and it is not a Git server.
 
 ### **2.2 Database-Native Architecture**
 
@@ -81,7 +87,7 @@ Sharp ships a single merge model. There is no rebase and no fast-forward variant
 Sharp exposes two coordinated surfaces:
 
 * A **library and HTTP API** consumed by agent harnesses. Harnesses open episodes, stream traces and intermediate artifacts, submit candidate snapshots, record judge outcomes, and promote outputs through this API.
-* A **Git-shaped CLI** for humans and operators: `sharp init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push`. A dedicated `sharp git` namespace handles Git remote interop: `sharp git clone`, `sharp git pull`, `sharp git push`.
+* A **Git-shaped CLI** for humans and operators working inside Sharp: `sharp init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push`. (`pull`/`push` here move data between a Sharp client and a Sharp server, not between Sharp and Git.) A dedicated `sharp git` namespace handles the two bounded Git interop operations: `sharp git import <url>` ingests an existing Git repository into Sharp, and `sharp git export <branch> <url>` pushes a completed linear Sharp branch out to a Git remote for backup or sharing.
 
 ### **3.2 Sharp Server**
 
@@ -94,7 +100,7 @@ The server provides:
 * Semantic representation storage and indexing
 * Mutable metadata APIs
 * Authentication and permissions
-* Git import, sync, and lossless export of linear history
+* Git import (one-shot ingest of an existing Git repository) and Git export (one-shot push of a completed linear branch to a Git remote)
 
 CI/CD, code review, and other human-facing automation are external.
 
@@ -301,13 +307,30 @@ In v1, ASTs and other semantic representations are queryable artifacts. **Semant
 
 ## **7. Git Interoperability**
 
-Git interoperability is a primary feature of Sharp, not a footnote. It exists so that Sharp repositories can be adopted incrementally and never strand their owners.
+Git interop in Sharp is bounded and one-shot in each direction. Sharp is not a Git client, not a Git server, and does not implement bidirectional sync. The two supported operations exist so that Sharp can adopt existing repositories without forcing a rewrite, and so that completed work in Sharp can be backed up or shared via standard Git remotes.
 
-* **Import**: `sharp git clone <url>` ingests a Git repository into Sharp, preserving the full linear-history object graph.
-* **Sync**: `sharp git pull` and `sharp git push` synchronize linear history with a configured Git remote.
-* **Export**: any linear history in Sharp is losslessly exportable to a standard Git remote.
+### **7.1 Import: `sharp git import <url>`**
 
-The honest caveat: non-linear history shapes produced by Sharp's merge model are not guaranteed to round-trip through Git. Bidirectional sync is supported for linear history; richer shapes are export-on-best-effort and may lose Sharp-specific metadata that has no Git equivalent. Episode metadata, semantic representations, and mutable commit metadata are Sharp-native and do not export to Git.
+Ingests an existing Git repository (typically by cloning it once with stock Git tooling and reading the resulting object database). Import preserves the full Git object graph as ingested:
+
+* **Full DAG.** Multi-parent merge commits are preserved as multi-parent commits. Sharp does not flatten history on the way in; that would discard information needed for blame, bisect, and audit.
+* **Canonical object bytes.** Blobs, trees, and commits are stored byte-for-byte as Git canonicalizes them, so their SHAs are stable on later export.
+* **HEAD and refs.** The repository's HEAD (including its symbolic target) and all refs under `refs/heads/` and `refs/tags/` are imported. Other ref namespaces (notes, replace, forge-specific PR refs) are not in v1.
+* **Annotated tags.** Annotated tag objects are first-class and preserved with their signatures.
+* **Signed commits.** Signature bytes inside commit objects are preserved verbatim. An imported signed commit re-exports with its signature still valid.
+* **Submodules and Git LFS.** Out of scope for v1. Submodule gitlinks (mode 160000) are preserved as tree entries but Sharp does not recursively ingest the submodule. LFS pointer files are ingested as ordinary blobs; the underlying large objects are not fetched. Both are explicit v1 punts (§9, §11.5).
+
+Once imported, the repository lives in Sharp. Continued work — commits, branches, merges, agent episodes — happens against Sharp's substrate. There is no automatic re-pull from the source remote; if upstream advances, the operator runs another targeted import.
+
+### **7.2 Export: `sharp git export <branch> <url>`**
+
+Pushes a completed **linear** Sharp branch to a Git remote as a means of backup or sharing.
+
+* **Linear-only.** A branch is exportable if and only if every commit on it has at most one parent reachable from the export tip. Branches with internal merges are either flattened by the operator first (an explicit `sharp ... --flatten` step that produces a new linear projection) or refused by export. This is the precondition that makes export deterministic and SHA-stable.
+* **Byte-canonical Git objects.** Sharp emits exact Git object bytes — correct tree-entry sort, modes (`100644`/`100755`/`120000`/`160000`), commit headers, encoding, and trailing newlines — so the SHAs Sharp computes match the SHAs the remote computes.
+* **New commits authored in Sharp are not signed.** Sharp does not hold the operator's GPG/SSH key. If an exported branch contains commits Sharp authored (rather than imported), those commits land on the remote unsigned. Imported commits that already carried signatures retain them.
+* **Sharp-native data does not export.** Episode metadata, semantic representations, and mutable commit metadata are Sharp-native. They stay in Sharp; the Git remote sees only the commit graph and source trees.
+* **One-shot, not subscription.** `sharp git export` is a one-time push of the named branch state. Sharp does not maintain a continuous mirror. Re-running the command after further work pushes the new state.
 
 ---
 
@@ -332,7 +355,8 @@ Rather than treating code changes as text diffs glued to ad-hoc logs, Sharp repr
 * Incremental recomputation of semantic data
 * Multi-language normalization
 * Episode volume and retention policy under high-fan-out harnesses (v1 partially addresses this via the artifact-as-CAS-pointer dedup strategy in §5.2; retention policy itself remains open)
-* Maintaining Git-isomorphic guarantees for linear history as the system evolves
+* Maintaining byte-canonical Git object emission on export (tree sort, modes, commit headers) as Sharp's internal model evolves
+* Honest handling of submodules and Git LFS on import — preserved as tree entries / pointer blobs but not recursively fetched in v1
 
 ---
 
@@ -374,19 +398,20 @@ These are reasonable v2 work items; they are not promised in v1.
 
 ### **11.1 Scope of v1**
 
-v1 ships a working VCS — `objects`, `refs`, `commits`, linear-history support, and the minimalist merge model of §2.6 — on a Postgres-only backend using Git's content-addressing hash (SHA-1, with SHA-256 supported per §4.0); Git import, sync, and lossless linear-history export, which is non-negotiable as the adoption path for the transition era; the episode schema from §5.1 (`episodes`, `episode_artifacts`, `episode_links`) with a working harness-side library that brackets a run; and the minimal semantic layer enumerated in §11.2. v1 explicitly defers cross-language semantic merge, control-flow graphs, multi-language semantic schemas, full Git wire-protocol compatibility, large-file policies, replication, forge integration APIs, and eval-loop tooling.
+v1 ships a working VCS — `objects`, `refs`, `commits`, full DAG support, and the minimalist merge model of §2.6 — on a Postgres-only backend using Git's content-addressing hash (SHA-1, with SHA-256 supported per §4.0); the two bounded Git interop operations of §7 (`sharp git import` and `sharp git export`); the episode schema from §5.1 (`episodes`, `episode_artifacts`, `episode_links`) with a working harness-side library that brackets a run; and the minimal semantic layer enumerated in §11.2. v1 explicitly defers cross-language semantic merge, control-flow graphs, multi-language semantic schemas, any form of Git server or wire-protocol implementation, bidirectional Git sync, submodule recursion, Git LFS object fetch, large-file policies, replication, forge integration APIs, and eval-loop tooling.
 
 ### **11.2 v1 Surface**
 
 * **Server.** Postgres schema covering `objects` (with the `algo` column from §4.0), `refs`, `commits`, `representations`, `commit_metadata`, `episodes`, `episode_artifacts`, and `episode_links`.
-* **HTTP/library API.** Endpoints for object put/get, ref read/update, commit create, episode open / append-artifact / finish, episode query, semantic-representation upsert/query, and Git import/sync/export.
-* **CLI.** Git-shaped subset: `sharp init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push`. Git interop namespace: `sharp git clone`, `sharp git pull`, `sharp git push`. Operator commands: `sharp episode list`, `sharp episode show`, `sharp episode redact`, and `sharp query <sql>` for ad-hoc reads against the unified store.
+* **HTTP/library API.** Endpoints for object put/get, ref read/update, commit create, episode open / append-artifact / finish, episode query, semantic-representation upsert/query, and the two Git interop operations (import, export).
+* **CLI.** Git-shaped subset for working inside Sharp: `sharp init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push` (Sharp client ↔ Sharp server). Git interop namespace: `sharp git import <url>` and `sharp git export <branch> <url>`. Operator commands: `sharp episode list`, `sharp episode show`, `sharp episode redact`, and `sharp query <sql>` for ad-hoc reads against the unified store.
 * **Semantic layer in v1.** File path, language detection, AST hash via Tree-sitter, top-level symbols, function ranges, and basic symbol references. Stored as queryable artifacts only; not consumed by merge.
 
 ### **11.3 What Gets Validated**
 
 * **Postgres-as-store cutoff.** v1 acceptance thresholds: commit creation under 50ms p99, checkout of a 10k-file tree under 2s, episode ingest at >100 episodes/sec on a single node. If these are not met, the architecture rethinks the storage layer — most likely moving blobs to a dedicated CAS while keeping metadata in Postgres.
-* **Git interop round-trip.** Round-trip 10 representative open-source repositories through `sharp git clone` → `sharp git push` to a fresh remote and bit-compare commit object IDs. Linear history must round-trip exactly.
+* **Git import fidelity.** Import 10 representative open-source repositories via `sharp git import`. For each, the imported object set must include every reachable blob/tree/commit/tag with byte-identical content (same SHAs as the source). Multi-parent commits, annotated tags, and signed-commit signatures must survive import.
+* **Git export round-trip.** For the linear `main` (or equivalent) branch of each of those 10 repos, run `sharp git export` to a fresh remote and bit-compare commit object SHAs against the source. Linear-branch export must produce byte-identical Git objects.
 * **Episode replay.** Take an archived episode, replay it against a different `model_id`, and produce a valid linked replay episode (`episode_links.relation = 'replay_of'`).
 * **Storage amplification.** Measure the ratio of episode-artifact storage to source-tree storage on a representative agent-driven workload. Flag if the ratio exceeds 50× and require a dedup analysis before declaring v1 complete.
 
@@ -394,18 +419,20 @@ v1 ships a working VCS — `objects`, `refs`, `commits`, linear-history support,
 
 1. **Phase 1 (Weeks 1–4).** Postgres schema, Git-hash CAS (SHA-1 with SHA-1DC collision detection on intake), object/ref/commit API, and the CLI subset (`init`, `add`, `commit`, `branch`, `merge`, `pull`, `push`) operating against a Sharp server. No episodes, no Git interop, no semantic layer yet.
 2. **Phase 2 (Weeks 5–8).** Episode tables and APIs, harness library, redaction APIs, replay primitive, and the operator CLI for episode introspection (`episode list/show/redact`).
-3. **Phase 3 (Weeks 9–12).** Git import/sync/export, Tree-sitter semantic representations, and semantic diff. Round-trip validation against the 10-repo corpus from §11.3.
+3. **Phase 3 (Weeks 9–12).** `sharp git import` and `sharp git export`, Tree-sitter semantic representations, and semantic diff. Import-fidelity and linear-export round-trip validation against the 10-repo corpus from §11.3.
 
 ### **11.5 Out of Scope (Recap)**
 
+* Acting as a Git client or Git server, or implementing the Git wire protocol beyond what `import` and `export` need (§0, §7).
+* Continuous bidirectional Git sync, automatic upstream re-pull, and forge integration APIs (§0, §7).
+* Recursive submodule ingest and Git LFS object fetch (§7.1).
 * Cross-language algorithmic semantic merge and control-flow graphs (§6, §0).
-* Full Git wire-protocol compatibility, replication, and forge integration APIs (§0).
 * Large-file storage policies and customer-held-key encryption at rest (§10.6).
 * Eval-loop tooling and training-pipeline orchestration on top of episodes.
 
 ### **11.6 Success Criteria**
 
-* Linear history round-trips losslessly to Git remotes for the 10-repo corpus.
+* Import preserves the full Git object graph (including multi-parent commits, annotated tags, and signed-commit signatures) for the 10-repo corpus, and linear-branch export produces byte-identical Git objects on a fresh remote.
 * Postgres-store benchmarks meet the §11.3 thresholds, **or** the design pivots blob storage to an external CAS with a documented migration path.
 * A reference agent harness can open, append to, and replay episodes via the library API.
 * SQL queries over the unified store produce useful answers. Sample queries that must work end-to-end: *"all episodes that touched file X"*, *"all failed siblings of commit Y"*, *"all episodes using model Z, with success rate broken down by harness version"*.
