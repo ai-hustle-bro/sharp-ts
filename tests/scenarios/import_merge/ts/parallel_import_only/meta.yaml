@@ -1,0 +1,17 @@
+name: parallel_import_only
+category: import_merge
+language: ts
+summary: >
+  Both branches add a different import after the same anchor line, but
+  neither branch changes the function body. Branch A adds
+  `import { readFileSync } from 'node:fs'`, Branch B adds
+  `import { resolve } from 'node:path'`. Because both inserts target the
+  same line, git produces a conflict. Sharp merges both imports cleanly
+  since they are purely additive and non-overlapping.
+expected_git_outcome: conflict
+expected_sharp_outcome: clean_ok
+validator: ts
+notes: |
+  Pure import-addition scenario. No body changes means the only
+  disagreement is the ordering of two independent new import lines.
+  Sharp's import-merge strategy should combine both without a dilemma.
