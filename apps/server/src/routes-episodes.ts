@@ -184,9 +184,7 @@ async function handleGetEpisode(_req: Request, ctx: RouteContext): Promise<Respo
 async function handleAnalyticsQuery(req: Request, ctx: RouteContext): Promise<Response> {
   const repoId = await repoIdFromCtx(ctx);
   if (!repoId) return jsonError(404, 'repo_not_found', ctx.params.repo!);
-  const body = (await req.json().catch(() => null)) as
-    | { sql?: string; params?: unknown[] }
-    | null;
+  const body = (await req.json().catch(() => null)) as { sql?: string; params?: unknown[] } | null;
   if (!body || typeof body.sql !== 'string') {
     return jsonError(400, 'bad_request', 'sql is required');
   }

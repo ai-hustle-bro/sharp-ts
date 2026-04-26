@@ -1,19 +1,19 @@
 /**
  * Sharp lane.
  *
- * Phase 13.13 deliverable: the lane runs each scenario through a real
- * Sharp client/server end-to-end. Materializes base/branch_a/branch_b
- * trees, snapshots each into Sharp, creates commits via the HTTP API,
- * then performs the merge by shelling out to stock `git` and recording
- * the result back into Sharp. No semantic merge yet (Phase 19+ replaces
- * the `git merge` shim with the real engine).
- *
- * The lane runner receives a pre-started SharpClient via the context so
- * it doesn't have to manage server/Postgres lifecycle per scenario.
+ * The lane runs each scenario through a real Sharp client/server. Trees
+ * for base/branch_a/branch_b are committed via the HTTP API, then the
+ * merge runs through Sharp's Tier 1 engine:
+ *   - rename propagation across files A didn't touch
+ *   - delete-then-edit emits a Tier 3 dilemma rather than auto-resolving
+ *   - other conflict patterns fall back to a `git merge` shim until the
+ *     remaining Phase 19+ strategies land
  */
-import { mkdir, cp } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, cp, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
 import { snapshotAndCommit, materializeTree, type SharpClient } from '../../../../apps/client/src';
+import { setOf, tier1Merge, type FileEntry } from '../../../../apps/client/src/merge';
 import { run } from '../../isolation/proc';
 import { hasConflictMarkers } from '../../classify/conflictMarkers';
 import type { LaneResult, Scenario } from '../../types';
@@ -33,6 +33,42 @@ const PINNED_AUTHOR = {
 
 async function git(args: readonly string[], cwd: string) {
   return run('git', args, { cwd });
+}
+
+/**
+ * Read every file under `root` recursively into a path-keyed list of
+ * {path, content}. Skips `.git/`, `node_modules/`, etc. so the merge
+ * engine only sees source files.
+ */
+async function readTreeFromDisk(root: string): Promise<FileEntry[]> {
+  const out: FileEntry[] = [];
+  async function walk(dir: string): Promise<void> {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === '.sharp' || entry.name === 'node_modules')
+        continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) {
+        const content = await readFile(full, 'utf8');
+        out.push({ path: relative(root, full).replaceAll('\\', '/'), content });
+      }
+    }
+  }
+  await walk(root);
+  return out;
+}
+
+async function materializeFiles(dest: string, files: Map<string, string>): Promise<void> {
+  await mkdir(dest, { recursive: true });
+  for (const [path, content] of files) {
+    const full = join(dest, path);
+    await mkdir(join(dest, path.split('/').slice(0, -1).join('/')), { recursive: true });
+    await writeFile(full, content);
+  }
+  // Avoid unused-import warnings in environments where mkdtemp/tmpdir
+  // aren't otherwise referenced.
+  void mkdtemp;
+  void tmpdir;
 }
 
 async function clearAndCopy(src: string, dst: string): Promise<void> {
@@ -97,18 +133,54 @@ export async function runSharpLane(
       message: 'branch_b\n',
     });
 
-    // Merge: stock git for now (Phase 13.13 plumbing milestone). Materialize
-    // base/a/b into an ephemeral git repo, run `git merge --no-ff`, capture
-    // outcome.
+    // Tier 1 merge engine: rename propagation across files A didn't
+    // touch; delete-then-edit emits a Tier 3 dilemma.
+    const baseFiles = await readTreeFromDisk(scenario.basePath);
+    const aFiles = await readTreeFromDisk(scenario.branchAPath);
+    const bFiles = await readTreeFromDisk(scenario.branchBPath);
+    const tier1 = await tier1Merge(setOf(baseFiles), setOf(aFiles), setOf(bFiles));
+
+    if (tier1.outcome === 'dilemma') {
+      return {
+        outcome: 'dilemma',
+        reason: tier1.dilemma?.reason,
+        durationMs: performance.now() - start,
+      };
+    }
+
+    if (tier1.outcome === 'clean_ok') {
+      // Materialize the engine's merged tree, snapshot back into Sharp,
+      // produce a merge commit linking both parents.
+      const mergedDir = resolve(workdir, 'sharp-merged');
+      await materializeFiles(mergedDir, tier1.files!);
+      await snapshotAndCommit(client, {
+        root: mergedDir,
+        parents: [aId, bId],
+        refName: refNameFor(scenario, 'merge'),
+        author: PINNED_AUTHOR,
+        committer: PINNED_AUTHOR,
+        message: 'merge of branch_b into branch_a\n',
+      });
+      return {
+        outcome: 'clean_ok',
+        reason:
+          tier1.renamesApplied && tier1.renamesApplied.length > 0
+            ? `tier1: rename propagation (${tier1.renamesApplied
+                .map((r) => `${r.oldName}→${r.newName}`)
+                .join(', ')})`
+            : 'tier1: trivial merge',
+        mergedTreePath: mergedDir,
+        durationMs: performance.now() - start,
+      };
+    }
+
+    // tier1.outcome === 'unhandled' → fall back to the git-merge shim
+    // until the remaining Phase 19+ strategies land.
     const gitWorkdir = resolve(workdir, 'sharp-merge');
     await mkdir(gitWorkdir, { recursive: true });
     const mergeOutcome = await runMergeShim(client, baseId, aId, bId, gitWorkdir);
 
     if (mergeOutcome.outcome === 'clean_ok' || mergeOutcome.outcome === 'clean_wrong') {
-      // Snapshot the merged tree back into Sharp and create a merge commit
-      // that ties the two parents together. This proves the round-trip
-      // through Sharp (the lane's whole point) even though we delegated
-      // the merge brains to git.
       await snapshotAndCommit(client, {
         root: gitWorkdir,
         parents: [aId, bId],
@@ -121,7 +193,9 @@ export async function runSharpLane(
 
     return {
       outcome: mergeOutcome.outcome,
-      reason: mergeOutcome.reason,
+      reason: tier1.reason
+        ? `tier1 fallback: ${tier1.reason}; ${mergeOutcome.reason ?? ''}`
+        : mergeOutcome.reason,
       stdout: mergeOutcome.stdout,
       stderr: mergeOutcome.stderr,
       exitCode: mergeOutcome.exitCode,

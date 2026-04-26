@@ -32,8 +32,10 @@
     "vitest": "^2.0.0"
   },
   "dependencies": {
+    "postgres": "^3.4.0",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "0.22",
     "yaml": "^2.5.0",
-    "zod": "^3.23.0",
-    "postgres": "^3.4.0"
+    "zod": "^3.23.0"
   }
 }
