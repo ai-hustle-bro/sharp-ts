@@ -13,6 +13,6 @@
     "noEmit": true,
     "types": ["bun", "node"]
   },
-  "include": ["tests/**/*.ts", "scripts/**/*.ts"],
-  "exclude": ["node_modules", "dist", "tests/_failures", "tests/scenarios/**"]
+  "include": ["tests/**/*.ts", "apps/**/*.ts", "packages/**/*.ts"],
+  "exclude": ["node_modules", "dist", "tests/scenarios/**"]
 }

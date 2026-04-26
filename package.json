@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "description": "Database-native, semantically-aware version control system for agentic software development",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "test": "bun run test:harness && bun run test:differential",
     "test:harness": "bun --bun vitest run tests/harness",
