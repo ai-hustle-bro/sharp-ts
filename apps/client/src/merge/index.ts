@@ -62,6 +62,214 @@ export function setOf(entries: readonly FileEntry[]): FileSet {
 }
 
 /**
+ * "Both pure additions" heuristic: compute an LCS-anchored merge that
+ * preserves every line in `base` and inserts each side's additions at
+ * the position they appear in their respective branch. Returns the
+ * merged content, or undefined if either branch deleted or modified
+ * any base lines.
+ *
+ * Algorithm:
+ *   1. Diff (base → a) and (base → b) at the line level. Both diffs
+ *      must consist only of insertions; any deletion or replacement
+ *      bails out (returns undefined).
+ *   2. Walk base; at each base-line index emit any A-side and B-side
+ *      insertions whose anchor is that index (A first, then B; ordering
+ *      is deterministic but unsorted across branches).
+ *   3. Append insertions whose anchor is past the last base line.
+ *
+ * This matches Git's `merge -s recursive` behavior on the additions-
+ * only case but emits no conflict markers when the two sides' additions
+ * happen to be adjacent or identical (we dedup byte-identical adjacent
+ * insertions to keep imports/exports tidy).
+ */
+export function tryConcatAdditions(base: string, a: string, b: string): string | undefined {
+  const baseLines = splitLines(base);
+  const aLines = splitLines(a);
+  const bLines = splitLines(b);
+  const aIns = pureInsertionsOrUndefined(baseLines, aLines);
+  const bIns = pureInsertionsOrUndefined(baseLines, bLines);
+  if (!aIns || !bIns) return undefined;
+
+  const out: string[] = [];
+  for (let i = 0; i <= baseLines.length; i++) {
+    const aHere = aIns.get(i) ?? [];
+    const bHere = bIns.get(i) ?? [];
+    // Block-level dedup: if A and B inserted the byte-identical block at
+    // this anchor (e.g., both added the same `use` line), include it
+    // once. Otherwise concatenate A's block first, then B's. We do NOT
+    // dedup at the line level because that wrongly eats the second copy
+    // of common boilerplate (`}\n`, blank lines, `  return ...;\n`).
+    if (aHere.length > 0 && bHere.length > 0 && aHere.join('') === bHere.join('')) {
+      out.push(...aHere);
+    } else {
+      out.push(...aHere, ...bHere);
+    }
+    if (i < baseLines.length) out.push(baseLines[i]!);
+  }
+  return out.join('');
+}
+
+/**
+ * Returns the "semantic" side's content if exactly one of A/B is a
+ * whitespace-equivalent reformat of base. Returns undefined when both
+ * sides changed something semantic, or when neither side did.
+ *
+ * Equivalence is checked at the AST level (Tree-sitter parse, structural
+ * comparison). Comments and string literals are part of the AST so
+ * comment-only or string-only changes are NOT considered whitespace-
+ * equivalent — they're real semantic edits.
+ */
+async function tryWhitespaceEquivalent(
+  path: string,
+  base: string,
+  a: string,
+  b: string,
+): Promise<string | undefined> {
+  const lang = detectLanguage(path);
+  if (!lang) return undefined;
+  const aIsReformat = await astEqual(lang, base, a);
+  const bIsReformat = await astEqual(lang, base, b);
+  if (aIsReformat && !bIsReformat) return b;
+  if (bIsReformat && !aIsReformat) return a;
+  return undefined;
+}
+
+/**
+ * Whitespace-collapsed text equality. Two source strings are
+ * "ast-equal" if their canonical token streams (everything that isn't
+ * a run of whitespace between tokens) are byte-identical. We compute
+ * this by parsing each side, walking the leaf tokens of the AST in
+ * order, and concatenating their texts with a single space separator.
+ *
+ * Why parse instead of just regex-stripping whitespace? Because a
+ * regex `\s+` strip would also eat whitespace *inside* string literals
+ * — which would falsely declare `"hello"` and `"h ello"` equivalent.
+ * The Tree-sitter parse keeps string content as a single token whose
+ * `text` includes its internal whitespace.
+ */
+async function astEqual(language: 'ts' | 'rust', x: string, y: string): Promise<boolean> {
+  if (x === y) return true;
+  const xs = await tokenize(language, x);
+  const ys = await tokenize(language, y);
+  return xs === ys;
+}
+
+interface AstNodeShape {
+  type: string;
+  text: string;
+  childCount: number;
+  children: AstNodeShape[];
+}
+
+async function tokenize(language: 'ts' | 'rust', src: string): Promise<string> {
+  const { parseFile } = await import('../semantic/parser');
+  const root = (await parseFile(language, src)).root as unknown as AstNodeShape;
+  const tokens: string[] = [];
+  collectLeafTokens(root, tokens);
+  return tokens.join('\x00');
+}
+
+/**
+ * Node types whose text content is not fully reconstructible from
+ * their child tokens — Tree-sitter's Rust and TS grammars represent
+ * `string_literal`, `template_string`, comments, etc. with delimiter
+ * tokens as children but keep the actual content only on the parent.
+ * For these we record the parent's full text and don't recurse;
+ * comparisons then catch content changes inside string/template
+ * literals.
+ */
+const ATOMIC_NODE_TYPES = new Set([
+  // Rust
+  'string_literal',
+  'raw_string_literal',
+  'char_literal',
+  'byte_string_literal',
+  'byte_literal',
+  'integer_literal',
+  'float_literal',
+  'line_comment',
+  'block_comment',
+  // TypeScript
+  'string',
+  'template_string',
+  'regex',
+  'number',
+  'comment',
+  'string_fragment',
+  'template_substitution',
+]);
+
+function collectLeafTokens(node: AstNodeShape, out: string[]): void {
+  if (node.childCount === 0) {
+    out.push(node.type + ':' + node.text);
+    return;
+  }
+  if (ATOMIC_NODE_TYPES.has(node.type)) {
+    out.push(node.type + ':' + node.text);
+    return;
+  }
+  for (const c of node.children) collectLeafTokens(c, out);
+}
+
+/** Split keeping line terminators so we can rejoin without losing them. */
+function splitLines(s: string): string[] {
+  if (s === '') return [];
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\n') {
+      out.push(s.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < s.length) out.push(s.slice(start));
+  return out;
+}
+
+/**
+ * Compute the insertions that turn `base` into `derived`, anchored at
+ * the base index *after which* each block of new lines belongs. Returns
+ * undefined if any base line was deleted or replaced (i.e., the diff is
+ * not a pure-addition diff).
+ *
+ * Uses a simple two-pointer LCS-like walk: every base line must appear
+ * in `derived` in order; anything in `derived` between consecutive base
+ * matches is a pure insertion at that anchor.
+ */
+function pureInsertionsOrUndefined(
+  base: readonly string[],
+  derived: readonly string[],
+): Map<number, string[]> | undefined {
+  const insertions = new Map<number, string[]>();
+  let bi = 0;
+  let di = 0;
+  while (bi < base.length) {
+    // Find the next derived line matching base[bi].
+    let dj = di;
+    while (dj < derived.length && derived[dj] !== base[bi]) dj++;
+    if (dj >= derived.length) {
+      // base[bi] missing from derived → not pure insertion.
+      return undefined;
+    }
+    if (dj > di) {
+      const block = derived.slice(di, dj);
+      const arr = insertions.get(bi) ?? [];
+      arr.push(...block);
+      insertions.set(bi, arr);
+    }
+    di = dj + 1;
+    bi += 1;
+  }
+  if (di < derived.length) {
+    const tail = derived.slice(di);
+    const arr = insertions.get(base.length) ?? [];
+    arr.push(...tail);
+    insertions.set(base.length, arr);
+  }
+  return insertions;
+}
+
+/**
  * Three-way classification per path. Returns the union of paths in any
  * tree, partitioned by which side(s) modified them.
  */
@@ -179,9 +387,49 @@ export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise
       case 'a_added_b_added_diff':
         unhandled = unhandled ?? `both branches added ${path} with different content`;
         break;
-      case 'both_different':
-        unhandled = unhandled ?? `both branches modified ${path}`;
+      case 'both_different': {
+        const baseContent = base.files.get(path)!;
+        // Whitespace-equivalence: if one side's diff vs base preserves
+        // the AST exactly (parse trees byte-identical when serialized
+        // structurally), that side is a pure reformat and the other
+        // side carries the real semantic change. Take the semantic
+        // side's content. Handles format/* and whitespace_only/*.
+        const equivOnly = await tryWhitespaceEquivalent(path, baseContent, c.a, c.b);
+        if (equivOnly !== undefined) {
+          let content = equivOnly;
+          for (const r of renames) {
+            const replaced = await replaceIdentifierAst(path, content, r.oldName, r.newName);
+            if (replaced.changed) {
+              content = replaced.content;
+              if (!renamesApplied.some((x) => x.oldName === r.oldName && x.newName === r.newName)) {
+                renamesApplied.push(r);
+              }
+            }
+          }
+          result.set(path, content);
+          break;
+        }
+        // Try concat-additions: both sides only added lines (no
+        // deletions), and their additions land in different regions.
+        // Handles reorder/import_merge cleanly.
+        const merged = tryConcatAdditions(baseContent, c.a, c.b);
+        if (merged !== undefined) {
+          let content = merged;
+          for (const r of renames) {
+            const replaced = await replaceIdentifierAst(path, content, r.oldName, r.newName);
+            if (replaced.changed) {
+              content = replaced.content;
+              if (!renamesApplied.some((x) => x.oldName === r.oldName && x.newName === r.newName)) {
+                renamesApplied.push(r);
+              }
+            }
+          }
+          result.set(path, content);
+        } else {
+          unhandled = unhandled ?? `both branches modified ${path}`;
+        }
         break;
+      }
       case 'a_deleted_b_edited':
       case 'b_deleted_a_edited':
         dilemmaPaths.push(path);
