@@ -392,5 +392,6 @@ Rather than treating code changes as text diffs glued to ad-hoc logs, Sharp repr
 This whitepaper specifies the Sharp protocol. The following companion documents cover the engineering and research surface that sits alongside it:
 
 - **[`docs/v1-plan.md`](./v1-plan.md)** — concrete v1 implementation plan: scope, surface, validation thresholds, phased delivery, success criteria, engineering risks, and the security/privacy posture for the initial release.
+- **[`docs/engineering-plan.md`](./engineering-plan.md)** — design-level breakdown of how the v1 plan gets built: storage layer, server HTTP API, client basics, Tree-sitter and merge engine, git compatibility, episode library, analytics, operator CLI, and per-component definitions of done.
 - **[`docs/research.md`](./research.md)** — open research questions and post-v1 directions: cross-language semantic merge, control-flow graph analysis, multi-language normalization, episode-retention policy, replay-as-evaluation methodology, and the structured-dilemma format.
 - **[`docs/test-plan.md`](./test-plan.md)** — the differential test harness driving Sharp's development: scenario fixtures, the Sharp-vs-git two-lane architecture, the three-tier merge contract from a test-correctness perspective, and the corpus that pins down "Sharp is better than git on real merges."

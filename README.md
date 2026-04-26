@@ -12,5 +12,6 @@ Sharp is in active design. v1 is targeted as a 12-week build covering the VCS co
 
 - **[Whitepaper — `docs/whitepaper.md`](./docs/whitepaper.md)** — the protocol specification: design principles, system architecture, data model, agent-episode schema, three-tier merge contract, Git interoperability.
 - **[v1 Implementation Plan — `docs/v1-plan.md`](./docs/v1-plan.md)** — concrete engineering plan: scope, surface, validation thresholds, phased delivery, success criteria, engineering risks, security and privacy posture.
+- **[Engineering Plan — `docs/engineering-plan.md`](./docs/engineering-plan.md)** — design-level breakdown of how the v1 plan gets built: storage layer, server HTTP API, client basics, Tree-sitter and merge engine, git compatibility, episode library, analytics. Pairs with v1-plan.
 - **[Research Directions — `docs/research.md`](./docs/research.md)** — open questions and post-v1 work: cross-language semantic merge, control-flow graph analysis, AST stability, episode-retention policy, replay-as-evaluation methodology, the Tier 3 dilemma format.
 - **[Test Plan — `docs/test-plan.md`](./docs/test-plan.md)** — differential test harness driving development: scenario fixtures, the Sharp-vs-git two-lane architecture, the corpus that pins down "Sharp is better than git on real merges."
