@@ -6,6 +6,7 @@
  */
 import postgres from 'postgres';
 import { registerRoutes } from './routes';
+import { registerEpisodeRoutes } from './routes-episodes';
 import { Router } from './router';
 import { runMigrations } from './migrate';
 import { verifyHashSafety } from './cas';
@@ -40,6 +41,7 @@ export async function startServer(opts: ServerOptions): Promise<ServerHandle> {
 
   const router = new Router(sql, { authDisabled: opts.authDisabled });
   registerRoutes(router);
+  registerEpisodeRoutes(router);
 
   const server = Bun.serve({
     port: opts.port ?? 0,

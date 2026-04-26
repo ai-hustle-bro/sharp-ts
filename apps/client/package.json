@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "main": "src/index.ts",
+  "bin": {
+    "sharp": "src/cli.ts"
+  },
   "dependencies": {
     "@sharp/git-canonical": "workspace:*"
   }

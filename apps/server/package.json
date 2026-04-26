@@ -10,6 +10,8 @@
   },
   "dependencies": {
     "@sharp/git-canonical": "workspace:*",
+    "@sharp/episodes": "workspace:*",
+    "@sharp/client": "workspace:*",
     "postgres": "^3.4.0"
   }
 }

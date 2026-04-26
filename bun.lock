@@ -24,6 +24,9 @@
     "apps/client": {
       "name": "@sharp/client",
       "version": "0.0.0",
+      "bin": {
+        "sharp": "src/cli.ts",
+      },
       "dependencies": {
         "@sharp/git-canonical": "workspace:*",
       },
@@ -32,6 +35,8 @@
       "name": "@sharp/server",
       "version": "0.0.0",
       "dependencies": {
+        "@sharp/client": "workspace:*",
+        "@sharp/episodes": "workspace:*",
         "@sharp/git-canonical": "workspace:*",
         "postgres": "^3.4.0",
       },
@@ -39,6 +44,9 @@
     "packages/episodes": {
       "name": "@sharp/episodes",
       "version": "0.0.0",
+      "dependencies": {
+        "@sharp/git-canonical": "workspace:*",
+      },
     },
     "packages/git-canonical": {
       "name": "@sharp/git-canonical",
