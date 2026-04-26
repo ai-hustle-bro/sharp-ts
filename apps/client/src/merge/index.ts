@@ -110,6 +110,41 @@ export function tryConcatAdditions(base: string, a: string, b: string): string |
 }
 
 /**
+ * Returns B's content with A's known renames applied, but only when
+ * A's edits to `path` are *fully accounted for* by those renames —
+ * i.e., A's content is byte-identical to base after un-applying the
+ * renames (running them in reverse). When that holds, A's diff is
+ * "rename only" and merging is just "apply A's renames to B's
+ * content."
+ *
+ * Returns undefined when A's edits include changes outside the rename.
+ */
+async function tryApplyRenamesToBContent(
+  path: string,
+  base: string,
+  a: string,
+  b: string,
+  renames: readonly DetectedRename[],
+): Promise<string | undefined> {
+  if (renames.length === 0) return undefined;
+  // Reverse-apply A's renames to A's content; if the result equals
+  // base, A's diff was rename-only.
+  let unrenamed = a;
+  for (const r of renames) {
+    const replaced = await replaceIdentifierAst(path, unrenamed, r.newName, r.oldName);
+    unrenamed = replaced.content;
+  }
+  if (unrenamed !== base) return undefined;
+  // Apply A's renames to B's content; that's the merged result.
+  let merged = b;
+  for (const r of renames) {
+    const replaced = await replaceIdentifierAst(path, merged, r.oldName, r.newName);
+    merged = replaced.content;
+  }
+  return merged;
+}
+
+/**
  * Returns the "semantic" side's content if exactly one of A/B is a
  * whitespace-equivalent reformat of base. Returns undefined when both
  * sides changed something semantic, or when neither side did.
@@ -460,6 +495,22 @@ export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise
         break;
       case 'both_different': {
         const baseContent = base.files.get(path)!;
+        // Rename-only-on-A path: if A's diff vs base is fully accounted
+        // for by the detected top-level renames, the merged content is
+        // B's content with those renames applied — so a use-site change
+        // in B's file (or a `pub use api::HttpClient;` in lib.rs) gets
+        // its identifier rewritten to the new name without losing B's
+        // additions.
+        const renameMerged = await tryApplyRenamesToBContent(path, baseContent, c.a, c.b, renames);
+        if (renameMerged !== undefined) {
+          result.set(path, renameMerged);
+          for (const r of renames) {
+            if (!renamesApplied.some((x) => x.oldName === r.oldName && x.newName === r.newName)) {
+              renamesApplied.push(r);
+            }
+          }
+          break;
+        }
         // Whitespace-equivalence: if one side's diff vs base preserves
         // the AST exactly (parse trees byte-identical when serialized
         // structurally), that side is a pure reformat and the other
