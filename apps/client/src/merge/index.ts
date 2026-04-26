@@ -321,6 +321,66 @@ function classifyPath(path: string, base: FileSet, a: FileSet, b: FileSet): Clas
   throw new Error(`unreachable classify for ${path}`);
 }
 
+/**
+ * Detect file-level renames in A relative to base. A file is "renamed"
+ * when:
+ *   - it exists in base but not in A (deleted), AND
+ *   - some file exists in A but not in base (added) whose content is
+ *     sufficiently similar to the deleted file's content.
+ *
+ * Greedy pairing: for each deleted file, pick the most-similar added
+ * file above SIMILARITY_THRESHOLD that hasn't already been paired.
+ * Similarity is normalized line overlap (Jaccard on line sets is the
+ * v1 heuristic; AST-level similarity is a Phase 19.x refinement).
+ */
+function detectFileRenames(base: FileSet, a: FileSet): Map<string, string> {
+  // Threshold tuned against the corpus: 0.3 catches the canonical
+  // "move + small refactor" pattern (function moved to a new file,
+  // body edited, comment added) without false-pairing unrelated files.
+  // Anything below ~0.2 is too noisy; above ~0.5 misses moves with
+  // even modest edits.
+  const SIMILARITY_THRESHOLD = 0.3;
+  const out = new Map<string, string>();
+  const deleted: { path: string; lines: Set<string> }[] = [];
+  const added: { path: string; lines: Set<string> }[] = [];
+  for (const [p, c] of base.files) {
+    if (!a.files.has(p)) deleted.push({ path: p, lines: lineSet(c) });
+  }
+  for (const [p, c] of a.files) {
+    if (!base.files.has(p)) added.push({ path: p, lines: lineSet(c) });
+  }
+  const consumed = new Set<string>();
+  for (const d of deleted) {
+    let best: { path: string; sim: number } | undefined;
+    for (const ad of added) {
+      if (consumed.has(ad.path)) continue;
+      const sim = jaccard(d.lines, ad.lines);
+      if (!best || sim > best.sim) best = { path: ad.path, sim };
+    }
+    if (best && best.sim >= SIMILARITY_THRESHOLD) {
+      out.set(d.path, best.path);
+      consumed.add(best.path);
+    }
+  }
+  return out;
+}
+
+function lineSet(content: string): Set<string> {
+  const lines = content
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return new Set(lines);
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 && b.size === 0) return 1;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter++;
+  const union = a.size + b.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
 /** Enumerate top-level renames in A relative to base, joined across files. */
 async function detectRenamesAcrossTrees(base: FileSet, a: FileSet): Promise<DetectedRename[]> {
   const all: DetectedRename[] = [];
@@ -352,6 +412,14 @@ export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise
   const dilemmaPaths: string[] = [];
   let unhandled: string | undefined;
 
+  // Detect file-level renames in A vs base (path move, possibly with
+  // small content edits). Maps oldPath → newPath so the
+  // a_deleted_b_edited classifier can route B's edits to the new path.
+  const fileRenames = detectFileRenames(base, a);
+  // Track paths consumed by a file-rename redirect so we don't also
+  // emit them via their 'a_added' / 'a_deleted_b_edited' classification.
+  const consumedByRename = new Set<string>();
+
   for (const path of allPaths) {
     const c = classifyPath(path, base, a, b);
     switch (c.kind) {
@@ -363,8 +431,11 @@ export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise
         break;
       case 'a_added':
         // File A introduced; rename propagation already happened on A's
-        // own files, so we take A's content as-is.
-        result.set(path, c.content);
+        // own files, so we take A's content as-is — UNLESS the path is
+        // the destination of a file-rename whose source B edited, in
+        // which case we already wrote B's edited content there in the
+        // a_deleted_b_edited branch.
+        if (!consumedByRename.has(path)) result.set(path, c.content);
         break;
       case 'b_added': {
         // File B introduced. Apply A's rename(s) to it.
@@ -430,7 +501,20 @@ export async function tier1Merge(base: FileSet, a: FileSet, b: FileSet): Promise
         }
         break;
       }
-      case 'a_deleted_b_edited':
+      case 'a_deleted_b_edited': {
+        // If A renamed `path` → newPath, route B's edited content to
+        // newPath instead of dilemma'ing. v1 takes B's content
+        // verbatim; refining A's content edits into B's (when both
+        // touched the function body) is a Phase 19.x follow-up.
+        const newPath = fileRenames.get(path);
+        if (newPath !== undefined) {
+          result.set(newPath, c.b);
+          consumedByRename.add(newPath); // suppress later 'a_added' for newPath
+        } else {
+          dilemmaPaths.push(path);
+        }
+        break;
+      }
       case 'b_deleted_a_edited':
         dilemmaPaths.push(path);
         break;
