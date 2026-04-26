@@ -199,6 +199,73 @@ export class EpisodeApi {
     );
     await checkResponse(res);
   }
+
+  /** Append an artifact that is already stored in the CAS, by hex id. */
+  async _appendArtifactRef(
+    episodeId: string,
+    kind: ArtifactKind,
+    contentRef: string,
+  ): Promise<{ seq: number }> {
+    const res = await fetch(
+      `${this.opts.url}/repos/${encodeURIComponent(this.opts.repo)}/episodes/${episodeId}/artifacts`,
+      {
+        method: 'POST',
+        headers: this.headers({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ kind, content_ref: contentRef }),
+      },
+    );
+    await checkResponse(res);
+    return (await res.json()) as { seq: number };
+  }
+
+  /** Fetch all artifacts for an episode in the order stored on the server. */
+  async _fetchArtifacts(episodeId: string): Promise<ArtifactRecord[]> {
+    const res = await fetch(
+      `${this.opts.url}/repos/${encodeURIComponent(this.opts.repo)}/episodes/${episodeId}/artifacts`,
+      { headers: this.headers() },
+    );
+    await checkResponse(res);
+    return ((await res.json()) as { artifacts: ArtifactRecord[] }).artifacts;
+  }
+
+  /**
+   * Fetch metadata for a single episode by id.
+   * Uses the list endpoint (no dedicated single-episode GET exists yet).
+   */
+  async _fetchEpisodeMeta(episodeId: string): Promise<EpisodeMeta> {
+    const res = await fetch(
+      `${this.opts.url}/repos/${encodeURIComponent(this.opts.repo)}/episodes`,
+      { headers: this.headers() },
+    );
+    await checkResponse(res);
+    const { episodes } = (await res.json()) as { episodes: EpisodeMeta[] };
+    const found = episodes.find((e) => e.id === episodeId);
+    if (!found) {
+      throw new SharpEpisodeError(404, `episode ${episodeId} not found`);
+    }
+    return found;
+  }
+}
+
+/** Artifact as returned by GET /repos/:repo/episodes/:id/artifacts */
+export interface ArtifactRecord {
+  seq: number;
+  kind: ArtifactKind;
+  content_ref: string | null;
+  inline: unknown;
+  created_at: string;
+}
+
+/** Episode metadata as returned by GET /repos/:repo/episodes */
+export interface EpisodeMeta {
+  id: string;
+  parent_commit: string;
+  agent_identity: string;
+  model_id: string;
+  harness_version: string;
+  tool_versions: Record<string, unknown>;
+  decoding_params: Record<string, unknown>;
+  status: string;
 }
 
 export class EpisodeHandle {
@@ -227,5 +294,57 @@ export class EpisodeHandle {
 
   linkReplayOf(originalId: string): Promise<void> {
     return this.api._link(this.id, originalId, 'replay_of');
+  }
+
+  /**
+   * Replay this episode with overridden provenance fields.
+   *
+   * Steps:
+   *   1. Fetch the original episode's metadata and artifacts.
+   *   2. Open a new episode with the same parent_commit / agent_identity /
+   *      tool_versions, but override model_id, harness_version, and/or
+   *      decoding_params from `overrides`.
+   *   3. Re-append all prompt and context artifacts in sequence order.
+   *   4. Link the new episode to this one with relation='replay_of'.
+   *   5. Return the new EpisodeHandle.
+   */
+  async replay(overrides: {
+    modelId?: string;
+    harnessVersion?: string;
+    decodingParams?: Record<string, unknown>;
+  }): Promise<EpisodeHandle> {
+    // 1. Fetch original episode metadata and artifacts in parallel.
+    const [meta, artifacts] = await Promise.all([
+      this.api._fetchEpisodeMeta(this.id),
+      this.api._fetchArtifacts(this.id),
+    ]);
+
+    // 2. Open a new episode with the same parentCommit, overriding provenance.
+    const newHandle = await this.api.openEpisode({
+      parentCommit: meta.parent_commit,
+      agentIdentity: meta.agent_identity,
+      modelId: overrides.modelId ?? meta.model_id,
+      harnessVersion: overrides.harnessVersion ?? meta.harness_version,
+      toolVersions: meta.tool_versions,
+      decodingParams: overrides.decodingParams ?? meta.decoding_params,
+    });
+
+    // 3. Re-append prompt and context artifacts in seq order.
+    const replayKinds = new Set<ArtifactKind>(['prompt', 'context']);
+    const sorted = [...artifacts].sort((a, b) => a.seq - b.seq);
+    for (const artifact of sorted) {
+      if (!replayKinds.has(artifact.kind)) continue;
+      if (artifact.content_ref !== null) {
+        // Artifact stored in CAS — reference it directly by hex id.
+        await this.api._appendArtifactRef(newHandle.id, artifact.kind, artifact.content_ref);
+      } else {
+        await newHandle.appendArtifact(artifact.kind, artifact.inline);
+      }
+    }
+
+    // 4. Link new episode to original with 'replay_of'.
+    await this.api._link(newHandle.id, this.id, 'replay_of');
+
+    return newHandle;
   }
 }

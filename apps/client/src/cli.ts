@@ -13,6 +13,9 @@
  *   SHARP_REPO   Default repo name (per-command override via --repo)
  */
 import { SharpClient } from './http';
+import { startPostgres } from '../../../tests/harness/pg-container';
+import { startServer } from '../../server/src/server';
+import { issueToken } from '../../server/src/auth';
 
 interface CliOpts {
   url: string;
@@ -221,12 +224,53 @@ async function projectPreview(args: string[]): Promise<void> {
   );
 }
 
+async function devServer(): Promise<void> {
+  process.stdout.write('Starting postgres container...\n');
+  const pg = await startPostgres();
+
+  process.stdout.write('Starting Sharp server...\n');
+  const server = await startServer({ dsn: pg.url, allowRawSha1: true });
+
+  const { token } = await issueToken(server.sql, {
+    principal: 'operator',
+    scope: 'operator',
+  });
+
+  const url = `http://127.0.0.1:${server.port}`;
+  process.stdout.write(
+    [
+      '',
+      'Sharp dev server started',
+      `URL:   ${url}`,
+      `Token: ${token}`,
+      '',
+      'Set in your shell:',
+      `  export SHARP_URL=${url}`,
+      `  export SHARP_TOKEN=${token}`,
+      '',
+    ].join('\n'),
+  );
+
+  await new Promise<void>((resolve) => {
+    const shutdown = (): void => {
+      process.stdout.write('\nShutting down...\n');
+      Promise.all([server.stop(), pg.stop()]).then(
+        () => resolve(),
+        () => resolve(),
+      );
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  });
+}
+
 function printUsage(): void {
   process.stdout.write(
     [
       'sharp — database-native VCS for agentic software development',
       '',
       'Usage:',
+      '  sharp dev',
       '  sharp admin create-repo <name> [--default-branch <ref>]',
       '  sharp admin issue-token --principal <p> --scope <s>',
       '  sharp repo list',
@@ -248,6 +292,8 @@ async function main(): Promise<number> {
   const args = process.argv.slice(2);
   const cmd = args.shift();
   switch (cmd) {
+    case 'dev':
+      return wrap(devServer());
     case 'admin': {
       const sub = args.shift();
       if (sub === 'create-repo') return wrap(adminCreateRepo(args));
