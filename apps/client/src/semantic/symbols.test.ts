@@ -51,6 +51,57 @@ struct PrivateStruct;
       'trait:Endpoint',
     ]);
   });
+
+  it('detects pub struct fields', async () => {
+    const src = `
+pub struct Config {
+    pub name: String,
+    pub timeout: u64,
+    hidden: bool,
+}
+`;
+    const syms = await extractSymbols('a.rs', src);
+    const fields = syms
+      .filter((s) => s.kind === 'struct_field')
+      .map((s) => s.name)
+      .sort();
+    expect(fields).toEqual(['name', 'timeout']);
+  });
+
+  it('does not extract fields from private structs', async () => {
+    const src = `
+struct Config {
+    pub name: String,
+}
+`;
+    const syms = await extractSymbols('a.rs', src);
+    expect(syms.filter((s) => s.kind === 'struct_field')).toEqual([]);
+  });
+
+  it('detects trait method signatures', async () => {
+    const src = `
+pub trait Display {
+    fn describe(&self) -> String;
+    fn format(&self) -> String;
+}
+`;
+    const syms = await extractSymbols('a.rs', src);
+    const methods = syms
+      .filter((s) => s.kind === 'trait_method')
+      .map((s) => s.name)
+      .sort();
+    expect(methods).toEqual(['describe', 'format']);
+  });
+
+  it('does not extract methods from private traits', async () => {
+    const src = `
+trait Display {
+    fn describe(&self) -> String;
+}
+`;
+    const syms = await extractSymbols('a.rs', src);
+    expect(syms.filter((s) => s.kind === 'trait_method')).toEqual([]);
+  });
 });
 
 describe('detectRenames', () => {
@@ -67,6 +118,30 @@ describe('detectRenames', () => {
     const before = await extractSymbols('a.ts', 'export function a() {}\nexport function b() {}');
     const after = await extractSymbols('a.ts', 'export function c() {}\nexport function d() {}');
     expect(detectRenames(before, after)).toEqual([]);
+  });
+
+  it('detects a struct field rename (name → label)', async () => {
+    const before = await extractSymbols('a.rs', 'pub struct User {\n    pub name: String,\n}\n');
+    const after = await extractSymbols('a.rs', 'pub struct User {\n    pub label: String,\n}\n');
+    const renames = detectRenames(before, after);
+    expect(renames).toContainEqual({ oldName: 'name', newName: 'label', kind: 'struct_field' });
+  });
+
+  it('detects a trait method rename (describe → display)', async () => {
+    const before = await extractSymbols(
+      'a.rs',
+      'pub trait Describable {\n    fn describe(&self) -> String;\n}\n',
+    );
+    const after = await extractSymbols(
+      'a.rs',
+      'pub trait Describable {\n    fn display(&self) -> String;\n}\n',
+    );
+    const renames = detectRenames(before, after);
+    expect(renames).toContainEqual({
+      oldName: 'describe',
+      newName: 'display',
+      kind: 'trait_method',
+    });
   });
 });
 

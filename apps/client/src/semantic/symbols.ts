@@ -21,7 +21,9 @@ export type SymbolKind =
   | 'const'
   | 'struct'
   | 'trait'
-  | 'mod';
+  | 'mod'
+  | 'struct_field'
+  | 'trait_method';
 
 export interface SymbolDef {
   name: string;
@@ -108,6 +110,46 @@ function rustPubItems(root: AstNode): SymbolDef[] {
     if (kind && isPubRust(node)) {
       const sym = symbolFromNode(node, kind);
       if (sym) out.push(sym);
+
+      // For pub structs: extract pub fields from field_declaration_list
+      if (node.type === 'struct_item') {
+        const fieldList = node.children.find((c) => c.type === 'field_declaration_list');
+        if (fieldList) {
+          for (const field of fieldList.children) {
+            if (field.type === 'field_declaration' && isPubRust(field)) {
+              const nameNode = field.children.find((c) => c.type === 'field_identifier');
+              if (nameNode) {
+                out.push({
+                  name: nameNode.text,
+                  kind: 'struct_field',
+                  start: nameNode.startIndex,
+                  end: nameNode.endIndex,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // For pub traits: extract method signatures from declaration_list
+      if (node.type === 'trait_item') {
+        const declList = node.children.find((c) => c.type === 'declaration_list');
+        if (declList) {
+          for (const item of declList.children) {
+            if (item.type === 'function_signature_item') {
+              const nameNode = item.children.find((c) => c.type === 'identifier');
+              if (nameNode) {
+                out.push({
+                  name: nameNode.text,
+                  kind: 'trait_method',
+                  start: nameNode.startIndex,
+                  end: nameNode.endIndex,
+                });
+              }
+            }
+          }
+        }
+      }
     }
     for (const c of node.children) walk(c);
   }
