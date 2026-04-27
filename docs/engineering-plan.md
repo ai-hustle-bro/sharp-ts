@@ -9,7 +9,7 @@ This document is the design-level breakdown of what to build, in what order, and
 The harness in `tests/` defines what "done" looks like: every scenario in the seed corpus must flip from FAIL to PASS by the end of v1. To get there, this plan delivers:
 
 - **Sharp client basics.** A working VCS surface (`init`, `clone`, `add`, `commit`, `branch`, `merge`, `pull`, `push`) operating against a Sharp server, with a working-tree shadow under `.sharp/`.
-- **Sharp client merge checks and execution.** The three-tier merge model from whitepaper §6 — deterministic semantic merge over Tree-sitter ASTs, intrinsic structural verification that Sharp owns directly (parse + symbol resolution; _no_ shell-out to language toolchains), automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation. Toolchain-specific checks (`tsc --noEmit`, `cargo check`, lints) are layered on through a Git-style **hooks** system that users opt into; the merge engine remains decoupled.
+- **Sharp client merge checks and execution.** The three-tier merge model from whitepaper §6 — deterministic semantic merge using language server APIs (`ts.LanguageService.findRenameLocations()` for TypeScript, rust-analyzer `textDocument/rename` for Rust), intrinsic structural verification via language diagnostic APIs (`getSemanticDiagnostics()` for TypeScript, `cargo check --message-format=json` for Rust), automatic Tier 2 oracle resolution against in-development branches, and structured Tier 3 dilemma escalation. Additional project-specific checks (`tsc --noEmit` with custom tsconfig, linters, custom validators) are layered on through a Git-style **hooks** system that users opt into; the merge engine's intrinsic path uses LS APIs directly.
 - **Continuous speculative merge.** Per whitepaper §6.7, every `(feature, target)` pair has an always-current `refs/sharp-merged/...` projection. Feature branches never need to be rebased on `main`; the projection absorbs the merge work continuously, and merge time is a CAS-style ref advance.
 - **Sharp server basics.** Postgres-backed content-addressed object store, refs with atomic compare-and-swap, commit creation, episode storage, semantic-representation storage, HTTP API.
 - **Sharp server analytics.** SQL-queryable development history. Hot indexes for the queries called out in v1-plan §6 (paths-touched, episode siblings, model success rates). A `sharp query <sql>` operator command that opens a read-only window onto the unified store.
@@ -43,8 +43,8 @@ This plan does **not** cover anything in [`research.md`](./research.md): cross-l
    |                 |
    v                 v
 +--+-------------+ +-+----------------------+
-| Tree-sitter    | | Git Interop (§8)        |
-| Semantic Layer | | import / export         |
+| Semantic Layer | | Git Interop (§8)        |
+| LS + fallback  | | import / export         |
 | (§6)           | | playback guarantee      |
 +--+-------------+ +-+----------------------+
    |
@@ -262,31 +262,31 @@ When `sharp checkout` or `sharp merge` writes the working tree, it does so from 
 
 Conflict output: when Sharp's merge engine cannot resolve, the client writes the dilemma payload to `.sharp/MERGE_DILEMMA.json` and prints a summary to stderr with a non-zero exit code. The client never writes `<<<<<<<` markers — that's a textual-merge artifact Sharp does not produce.
 
-## 6. Tree-sitter and Semantic Layer
+## 6. Semantic Layer: Language Servers, Not DIY Parsing
 
-### 6.1 Parsers
+The primary path for semantic analysis in Sharp is the language's own production toolchain. When a language already has a production-grade language server, Sharp calls it — it does not reimplement symbol extraction, reference resolution, or rename tracking itself. Tree-sitter is retained as a lightweight parse check and as a fallback for languages that do not yet have a mature LSP.
 
-`tree-sitter` (npm package, native bindings) plus `tree-sitter-typescript` and `tree-sitter-rust` grammars, version-pinned in `package.json` and recorded in the semantic representation alongside the parsed AST so a future grammar bump triggers cache invalidation rather than silent drift (see `research.md` §3 for the unsolved cache-invalidation question — v1 does the simple thing: eager invalidate on grammar version mismatch).
+### 6.1 Language Server Backends
 
-Files outside the supported language set are still tracked as blobs but get no semantic representation. Their merges fall back to text three-way merge (or, in v1, are reported as conflicts the operator must resolve manually — Sharp does not silently text-merge non-supported languages).
+**TypeScript** — `ts.LanguageService` (TypeScript Compiler API). Already implemented in `apps/client/src/semantic/symbols.ts`. Sharp constructs a `LanguageServiceHost` backed by the materialized candidate tree and calls into the compiler API directly — no subprocess, no LSP wire protocol overhead for the primary TypeScript path.
 
-### 6.2 Symbol Table and Reference Resolution
+**Rust** — `rust-analyzer` LSP subprocess (planned Phase 19.x). Sharp spawns rust-analyzer as a subprocess, initializes an LSP session against the candidate project root, and issues standard LSP requests (`textDocument/rename`, `textDocument/callHierarchy`, `textDocument/diagnostic`). See `research.md` §10 for the known gaps (initialization latency, indexing time, clean shutdown).
 
-Per language, Sharp extracts:
+**Other languages** — Tree-sitter as a fallback approximation. Files outside the TypeScript/Rust set are still tracked as blobs and get a tree-sitter parse check; symbol extraction at this level is best-effort. Their merges fall back to text three-way merge or, in v1, are reported as conflicts the operator must resolve manually.
 
-- File path and detected language.
-- AST in a normalized JSON form (Tree-sitter's S-expression flattened to `{kind, range, children}`).
-- Top-level symbols with their kind (`function`, `class`, `interface`, `struct`, `trait`, `module`, `const`).
-- Function ranges (byte ranges in the source; for diff localization).
-- Symbol references — every `Identifier`/`PathSegment` resolved to a defining symbol when possible.
+### 6.2 Call Graph Analysis
 
-Reference resolution is intentionally shallow in v1: lexical-scope walking plus import/use following. Full semantic analysis (type-driven overload resolution, generic instantiation tracking) is post-v1; users who need that level of correctness gate it through a `pre-merge` hook (e.g., the stock `examples/hooks/tsc-noemit.ts`). Sharp's merge engine itself stays language-toolchain-free.
+Call hierarchy analysis gives Sharp a cross-file understanding of a change's blast radius before the merge engine attempts resolution:
+
+- **TypeScript**: `languageService.getCallHierarchyItems()` / `callHierarchy/incomingCalls` — enumerates every call site of a function transitively.
+- **Rust**: rust-analyzer `callHierarchy` — equivalent LSP call hierarchy capability.
+- **Use case**: before Tier 1 attempts rename propagation, Sharp queries the call graph to enumerate all files that reference the renamed symbol. This scopes the edit set precisely and allows the merge engine to fail fast if a referenced file is not in the candidate tree.
 
 ### 6.3 Storage and Cache Lifecycle
 
-Semantic representations are stored in the `representations` table keyed on `(object_id, layer, version)`. Layers in v1: `ast`, `symbols`, `references`. The `version` column captures the grammar/extractor version; queries for "the current AST of this blob" pin the version Sharp's running, and stale rows for older versions are reaped on a TTL.
+Semantic representations are stored in the `representations` table keyed on `(object_id, layer, version)`. Layers in v1: `symbols`, `references`, `diagnostics`. The `version` column captures the language server / extractor version; queries for "the current symbols for this blob" pin the version Sharp's running, and stale rows for older versions are reaped on a TTL.
 
-Cache invalidation policy: on extractor or grammar bump, all rows with the old version remain (audit trail) but lookups never hit them. A background reaper deletes rows older than 30 days that are not referenced by any extant query. v1 ships the reaper as a manual command (`sharp admin reap-representations`); automatic background reaping is post-v1.
+Cache invalidation policy: on toolchain or language server version bump, all rows with the old version remain (audit trail) but lookups never hit them. A background reaper deletes rows older than 30 days that are not referenced by any extant query. v1 ships the reaper as a manual command (`sharp admin reap-representations`); automatic background reaping is post-v1.
 
 ## 7. Merge Engine
 
@@ -307,24 +307,24 @@ The AST-level merge:
 - For each matched node:
   - If A and B both modified and the modifications are non-overlapping (different child subtrees) → take both.
   - If A and B both modified and overlap → either pick the one consistent with the other's renames, or surface as a conflict candidate.
-- Renames detected at the symbol-table level: a symbol present in base + B with the same name and present in A under a different name (with body similarity above threshold) is treated as a rename. References to the old name in B-side files are rewritten to the new name during merge — this is the move that converts the canonical `clean_wrong` cross-file-rename scenario into `clean_ok`.
+- Rename propagation calls `findRenameLocations()` (TypeScript via `ts.LanguageService`) or `textDocument/rename` (Rust via rust-analyzer LSP) to get the complete set of edit locations for any detected rename. This is the same API editors use for F2-rename; Sharp gets a correct-by-construction reference list rather than approximating it via pattern matching. References to the old name in B-side files are rewritten to the new name during merge — this is the move that converts the canonical `clean_wrong` cross-file-rename scenario into `clean_ok`.
 - File-level renames (path move + content edit) are reconstructed by matching tree entries by content-hash and moderate-similarity body comparison.
 
 The output of Tier 1 is a _set_ of candidate merge trees (typically one, sometimes more when rename detection has multiple plausible interpretations).
 
 ### 7.2 Intrinsic Verification
 
-Every Tier 1 candidate must pass Sharp's **intrinsic structural verification** before being emitted as a candidate merge tree. This is the layer Sharp owns directly:
+Every Tier 1 candidate must pass Sharp's **intrinsic structural verification** before being emitted as a candidate merge tree. Structural verification uses the language's own diagnostic APIs:
 
-- Every modified file parses cleanly (Tree-sitter).
-- Symbol references resolve against the merged symbol table.
-- Function arities match call sites at the call-site level.
-- Imports / `use` declarations point at symbols that exist in the merged tree.
+- Every modified file parses cleanly (Tree-sitter parse-level check).
+- TypeScript candidates: `ts.LanguageService.getSemanticDiagnostics()` and `getDeclarationDiagnostics()` run against the merged virtual project. Any error-level diagnostic drops the candidate.
+- Rust candidates: `cargo check --message-format=json` runs against the merged candidate tree. Any `error`-level message drops the candidate.
+- Symbol references resolve against the merged symbol table (as reported by the language server).
 - Cross-file rename propagation, when performed, leaves no dangling references to the renamed-away identifier.
 
 A candidate that fails any intrinsic check is dropped. If only one candidate exists and it fails, Sharp escalates directly to Tier 3 with the failures attached.
 
-**Sharp's merge engine deliberately does not shell out to language toolchains.** Coupling intrinsic merge correctness to `tsc` or `cargo` versions ties the engine's contract to tools it does not own — an antipattern. Toolchain-specific checks are layered on through the hooks system (§7a below); stock examples for `tsc --noEmit` and `cargo check` are shipped, but nothing in the merge engine depends on them.
+This is distinct from the hooks system: intrinsic verification is always on and uses the LS diagnostic APIs Sharp already invokes for rename. Hooks (§7a) layer on additional project-specific or operator-chosen checks beyond what the language server reports.
 
 Future work: control-flow graph analysis (research.md §2) catches a further class of merge breakages and would slot into the intrinsic verification layer; v1 stops at Tree-sitter parse + symbol resolution.
 
@@ -769,23 +769,23 @@ Bench harness `apps/server/bench/git-roundtrip.ts` clones 10 representative open
 
 ### Phase 3 (Weeks 9–12) — Semantic Merge and Git Interop
 
-- Tree-sitter integration for TypeScript and Rust; representations storage.
-- Tier 1 deterministic merge + intrinsic structural verification + hooks system (with stock `examples/hooks/`). The corpus's `clean_wrong` scenarios flip green via fixture-installed `pre-merge` hooks running `tsc`/`cargo check`.
+- Language server integration: `ts.LanguageService` host backed by the materialized candidate tree (TypeScript); rust-analyzer LSP subprocess scaffolding (Rust). Tree-sitter retained for parse-level checks and non-TS/Rust languages.
+- Tier 1 deterministic merge using `findRenameLocations()` / `textDocument/rename` for rename propagation; intrinsic verification using `getSemanticDiagnostics()` / `cargo check --message-format=json`. Hooks system lands alongside with stock `examples/hooks/`. The corpus's `clean_wrong` scenarios flip green via these LS-backed checks.
 - Tier 2 oracle, Tier 3 dilemma. Most remaining `conflict` scenarios flip green.
 - `sharp git import` and `sharp git export`. The 10-repo round-trip suite passes.
 - **Done =** the full corpus (`bun run test:differential`) reaches its target outcomes. The two `dilemma` scenarios (delete-then-edit) report `dilemma`; everything else reports `clean_ok`. CI's differential workflow flips from RED to GREEN.
 
 ## 16. Risks and Mitigations
 
-| Risk                                                                               | Mitigation                                                                                                          |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Tree-sitter rename detection mis-fires and Sharp emits wrong merges                | Verification gate catches anything that fails to compile; corpus catches semantic regressions per fixture           |
-| Postgres-as-store fails performance thresholds                                     | v1-plan §6 success criterion includes "or pivot blob storage to external CAS with documented migration path"        |
-| Git canonical-byte preservation has subtle bugs (signed commits, unicode messages) | The 10-repo round-trip suite (§14.4) bit-compares SHAs — any drift is caught                                        |
-| Tier 2 oracle is too aggressive, picks wrong candidate from oracle branches        | Rare in practice (most cases land at Tier 1); when it happens, gate failure on the "wrong" candidate dropping it    |
-| Episode storage growth under high fan-out                                          | CAS dedup of artifact payloads; retention policy is research-track but the storage primitives don't preclude it     |
-| Schema migration applied incorrectly in production                                 | Migrations run in a transaction; failed migrations roll back; `SHARP_MIGRATE_ON_BOOT=0` lets operators run manually |
-| Auth model too simple for some deployments                                         | Bearer tokens + scopes are the minimum; OAuth/OIDC integration is post-v1                                           |
+| Risk                                                                               | Mitigation                                                                                                                                              |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Language server rename detection mis-fires and Sharp emits wrong merges            | `getSemanticDiagnostics()` / `cargo check` verification gate catches anything that fails to type-check; corpus catches semantic regressions per fixture |
+| Postgres-as-store fails performance thresholds                                     | v1-plan §6 success criterion includes "or pivot blob storage to external CAS with documented migration path"                                            |
+| Git canonical-byte preservation has subtle bugs (signed commits, unicode messages) | The 10-repo round-trip suite (§14.4) bit-compares SHAs — any drift is caught                                                                            |
+| Tier 2 oracle is too aggressive, picks wrong candidate from oracle branches        | Rare in practice (most cases land at Tier 1); when it happens, gate failure on the "wrong" candidate dropping it                                        |
+| Episode storage growth under high fan-out                                          | CAS dedup of artifact payloads; retention policy is research-track but the storage primitives don't preclude it                                         |
+| Schema migration applied incorrectly in production                                 | Migrations run in a transaction; failed migrations roll back; `SHARP_MIGRATE_ON_BOOT=0` lets operators run manually                                     |
+| Auth model too simple for some deployments                                         | Bearer tokens + scopes are the minimum; OAuth/OIDC integration is post-v1                                                                               |
 
 ## 17. Out of Scope
 

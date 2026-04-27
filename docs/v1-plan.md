@@ -31,13 +31,13 @@ Endpoints for object put/get, ref read/update, commit create, episode open / app
 
 ### Semantic layer
 
-For **TypeScript** and **Rust** in v1:
+Semantic analysis via language-native tooling:
 
-- File path and language detection.
-- AST via Tree-sitter.
-- Top-level symbols, function ranges, basic symbol references.
+- **TypeScript**: `ts.LanguageService` (TypeScript Compiler API). Sharp calls `findRenameLocations()` to enumerate rename locations and `getSemanticDiagnostics()` / `getDeclarationDiagnostics()` for structural verification.
+- **Rust**: `rust-analyzer` LSP subprocess. Sharp issues `textDocument/rename` to enumerate rename locations and `cargo check --message-format=json` for structural verification.
+- **Other languages**: Tree-sitter is retained as a lightweight parse check and for languages without a mature LSP.
 
-These representations are consumed by the Tier 1 merge model (whitepaper §6.1) and by Sharp's intrinsic structural verification (whitepaper §6.2). Sharp's merge engine does **not** shell out to language toolchains — checks like `tsc --noEmit` or `cargo check` are exposed through the hooks system (whitepaper §6.3); stock examples ship under `examples/hooks/`. Control-flow graphs and cross-language normalization are post-v1 (`research.md`).
+These representations are consumed by the Tier 1 merge model (whitepaper §6.1) and by Sharp's intrinsic structural verification (whitepaper §6.2). Additional project-specific checks are exposed through the hooks system (whitepaper §6.3); stock examples ship under `examples/hooks/`. Control-flow graphs and cross-language normalization are post-v1 (`research.md`).
 
 ## 3. What Gets Validated
 

@@ -58,13 +58,11 @@ This eliminates the split between filesystem repositories and application databa
 
 ### **2.3 Semantic Representations as Artifacts**
 
-Sharp augments source code with derived representations:
-
-- ASTs
-- Symbol tables
-- Language server outputs
+Sharp augments source code with semantic representations, but does not reimplement semantic analysis itself. Instead, Sharp delegates to each language's own production toolchain: `ts.LanguageService` (TypeScript Compiler API) for TypeScript, and rust-analyzer (via LSP subprocess) for Rust. Sharp calls these tools; it does not reimplement them.
 
 These representations are both queryable artifacts in their own right (for retrieval, evaluation, audit) and the inputs to Sharp's merge model. See §6 for how they participate in deterministic semantic merge and the verification gate.
+
+Call hierarchy analysis (TypeScript's `textDocument/callHierarchy`, rust-analyzer's equivalent) gives Sharp a cross-file understanding of what a change impacts — the blast radius of a rename or signature change — before the merge engine attempts resolution.
 
 ### **2.4 Agent Episodes as First-Class Metadata**
 
@@ -303,15 +301,15 @@ Sharp's merge contract is the central reason an autonomous agent harness can ado
 
 ### **6.1 Tier 1 — Deterministic Semantic Merge**
 
-In v1, ASTs and other semantic representations (§2.3) are queryable artifacts _and_ the inputs to merge. With AST-level matching and symbol-aware rename tracking, the vast majority of cases that text-merge classifies as conflicts (or, worse, silently mis-resolves) collapse to a single deterministic answer. This is the common path. The corpus expectation is that most scenarios land here.
+In v1, semantic representations (§2.3) are queryable artifacts _and_ the inputs to merge. Sharp calls `ts.LanguageService.findRenameLocations()` for TypeScript and rust-analyzer's `textDocument/rename` for Rust to enumerate every reference that needs updating when a symbol is renamed. These are the same APIs editors use for F2-rename; Sharp gets correct-by-construction reference lists rather than approximating them. The vast majority of cases that text-merge classifies as conflicts (or, worse, silently mis-resolves) collapse to a single deterministic answer. This is the common path. The corpus expectation is that most scenarios land here.
 
-**Semantic diff** — differences computed and surfaced at AST and symbol level, in addition to textual diffs — is the user-facing projection of the same machinery.
+**Semantic diff** — differences computed and surfaced at the symbol level, in addition to textual diffs — is the user-facing projection of the same machinery.
 
 ### **6.2 Intrinsic Verification**
 
-Every candidate merge tree produced by Tier 1 must pass Sharp's **intrinsic structural verification** before being considered a successful merge. This is the layer Sharp owns directly and is deliberately not coupled to any language toolchain:
+Every candidate merge tree produced by Tier 1 must pass Sharp's **intrinsic structural verification** before being considered a successful merge. This layer uses the language's own diagnostic APIs rather than custom structural checks:
 
-- The merged tree parses cleanly (Tree-sitter).
+- The merged tree parses cleanly (Tree-sitter for parse-level checks; `ts.LanguageService.getSemanticDiagnostics()` and `getDeclarationDiagnostics()` for TypeScript; `cargo check --message-format=json` for Rust).
 - Symbol references in the merged tree resolve against the merged symbol table.
 - Function arities and import targets are consistent.
 - Cross-file rename propagation, if performed, leaves no dangling references to renamed-away identifiers.

@@ -86,6 +86,20 @@ The whitepaper makes several empirical claims that should be re-checked once Sha
 
 These are not blockers for v1 — v1 ships and we measure — but they are the first set of questions to ask once Sharp is live somewhere real.
 
+## 10. Language Server Integration — Known Gaps
+
+Sharp's language-server-first architecture (§2.3 of the whitepaper, §6 of the engineering plan) delegates semantic analysis to production-grade toolchains rather than reimplementing it. The following gaps are known and must be closed as the implementation matures:
+
+**Multi-file LanguageServiceHost.** The current TypeScript implementation in `apps/client/src/semantic/symbols.ts` uses a single-file host — it provides the TypeScript compiler with only the file being analyzed, not the full project. Correct cross-file rename propagation requires upgrading the host to pass the full materialized candidate tree as a virtual project, so that `findRenameLocations()` returns references in files other than the one being renamed. Without this, cross-file renames return incomplete edit sets.
+
+**rust-analyzer LSP subprocess.** Spawning rust-analyzer introduces initialization latency (project discovery and initial indexing can take several seconds on a large crate graph), requires clean shutdown on cancel or timeout, and must handle the case where rust-analyzer is not installed. Sharp needs a retry/fallback strategy when the subprocess fails to initialize within a deadline, and must record the rust-analyzer version in the semantic representation's `version` column for cache invalidation.
+
+**Call graph analysis.** Using `callHierarchy/incomingCalls` (TypeScript) or rust-analyzer's equivalent to assess a change's blast radius before attempting Tier 1 merge. The open questions: at what depth should the call graph be walked, how are indirect calls (higher-order functions, dynamic dispatch) represented, and when does the blast radius exceed what Tier 1 can safely handle (warranting an early Tier 3 escalation)?
+
+**Languages without LSPs.** For languages that have no mature language server, Sharp falls back to Tree-sitter for parse-level checks and treats symbol extraction as best-effort. The graceful fallback strategy is: tree-sitter parse check passes → allow merge with a warning that semantic verification was skipped; tree-sitter parse fails → drop candidate and escalate to Tier 3 as a conflict. This boundary needs to be documented and enforced consistently.
+
+**Cross-language LSP federation.** When a TypeScript client calls a Rust library (via Wasm, FFI, or generated bindings), neither the TypeScript language service nor rust-analyzer sees the full picture. A rename on the Rust side that changes the exported symbol name requires updates in the TypeScript caller that neither LSP will automatically surface. This is a structural gap in the language-server model for polyglot repos. The v1 answer is to surface this as a Tier 3 dilemma when cross-language references are detected; a deeper solution (a cross-language reference oracle) is post-v1 research.
+
 ## 9. Other Open Threads
 
 - **Closed-loop learning from deployment outcomes.** Originally proposed and then cut for being out of scope (it crosses into MLOps territory). If episode replay matures into a real eval methodology, this might re-enter scope as the obvious extension.
