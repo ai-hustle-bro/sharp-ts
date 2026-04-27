@@ -1,15 +1,22 @@
 /**
  * AST-driven symbol detection and identifier rewriting.
  *
- * For TypeScript files: uses the TypeScript Compiler API (ts.createSourceFile)
- * to walk the AST and extract top-level exported declarations and identifier
- * occurrences. The TS compiler correctly understands exported declarations and
- * skips string literals automatically (identifier nodes don't appear inside
- * strings).
+ * For TypeScript files:
+ *   - extractSymbols: uses ts.createSourceFile (single-file parser) to walk
+ *     the AST and extract top-level exported declarations. This is sufficient
+ *     for the rename detection heuristic since we only need top-level export
+ *     names from a single file.
+ *   - replaceIdentifierAst: uses ts.createLanguageService with
+ *     findRenameLocations() so the TS compiler correctly handles imports,
+ *     re-exports, type references, JSX usage, and shorthand properties — and
+ *     correctly does NOT rename string literals.
  *
  * For Rust files: uses Tree-sitter (web-tree-sitter + prebuilt WASM grammars)
  * to walk the parse tree and extract pub items. The Rust path is unchanged.
  */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as ts from 'typescript';
 import { detectLanguage, parseFile, type Language } from './parser';
 
@@ -147,31 +154,102 @@ function extractSymbolsTs(content: string): SymbolDef[] {
   return out;
 }
 
+/**
+ * Fallback identifier replacement using word-boundary regex.
+ * Used when the LanguageService cannot rename (e.g., ambient contexts,
+ * or the name does not appear at a renameable position).
+ */
+function replaceIdentifierSimple(
+  content: string,
+  oldName: string,
+  newName: string,
+): { changed: boolean; content: string } {
+  const re = new RegExp(`\\b${oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
+  const out = content.replace(re, newName);
+  return { changed: out !== content, content: out };
+}
+
+/**
+ * TypeScript identifier replacement using ts.createLanguageService and
+ * findRenameLocations(). The TS compiler correctly handles:
+ *   - Import specifiers (`import { foo }` → `import { bar }`)
+ *   - Type references (`const x: Foo` → `const x: Bar`)
+ *   - JSX element names and shorthand properties
+ *   - String literals are NOT renamed (compiler knows the difference)
+ *
+ * Implementation note: a temporary directory is used so the LanguageService
+ * can read the file from disk. The directory is cleaned up in a finally block.
+ *
+ * TODO: upgrade to a multi-file LanguageService that can follow cross-file
+ * references when the merge engine materializes the full candidate tree to
+ * disk. See findRenameLocations() — it already returns locations across all
+ * files in the LanguageServiceHost's getScriptFileNames() list.
+ */
 function replaceIdentifierTs(
   content: string,
   oldName: string,
   newName: string,
 ): { changed: boolean; content: string } {
-  const sourceFile = ts.createSourceFile('__sharp__.ts', content, ts.ScriptTarget.ESNext, true);
-  const ranges: { start: number; end: number }[] = [];
+  // Fast path: bail early if the name isn't anywhere in the source text.
+  const pos = content.indexOf(oldName);
+  if (pos < 0) return { changed: false, content };
 
-  function walk(node: ts.Node): void {
-    if (ts.isIdentifier(node) && node.text === oldName) {
-      ranges.push({ start: node.getStart(sourceFile, false), end: node.getEnd() });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'sharp-ts-ls-'));
+  const fileName = join(tmpDir, 'file.ts');
+  writeFileSync(fileName, content);
+
+  try {
+    const host: ts.LanguageServiceHost = {
+      getScriptFileNames: () => [fileName],
+      getScriptVersion: () => '0',
+      getScriptSnapshot: (f) => {
+        try {
+          return ts.ScriptSnapshot.fromString(readFileSync(f, 'utf8'));
+        } catch {
+          return undefined;
+        }
+      },
+      getCurrentDirectory: () => tmpDir,
+      getCompilationSettings: () => ({
+        target: ts.ScriptTarget.ESNext,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+        strict: false,
+        skipLibCheck: true,
+      }),
+      getDefaultLibFileName: ts.getDefaultLibFilePath,
+      fileExists: ts.sys.fileExists,
+      readFile: ts.sys.readFile,
+      readDirectory: ts.sys.readDirectory,
+    };
+
+    const service = ts.createLanguageService(host, ts.createDocumentRegistry());
+
+    const renameInfo = service.getRenameInfo(fileName, pos, { allowRenameOfImportPath: false });
+    if (!renameInfo.canRename) {
+      // LanguageService cannot rename at this position (e.g., the first
+      // occurrence is inside a string or comment). Fall back to the simple
+      // word-boundary regex so callers always get a best-effort result.
+      return replaceIdentifierSimple(content, oldName, newName);
     }
-    ts.forEachChild(node, walk);
-  }
-  walk(sourceFile);
 
-  if (ranges.length === 0) return { changed: false, content };
+    const locations = service.findRenameLocations(fileName, pos, false, false, undefined);
+    if (!locations || locations.length === 0) return { changed: false, content };
 
-  // Apply replacements right-to-left to preserve offsets.
-  ranges.sort((a, b) => b.start - a.start);
-  let out = content;
-  for (const r of ranges) {
-    out = out.slice(0, r.start) + newName + out.slice(r.end);
+    // Apply replacements right-to-left to preserve earlier offsets.
+    const spans = locations
+      .filter((l) => l.fileName === fileName)
+      .map((l) => ({ start: l.textSpan.start, end: l.textSpan.start + l.textSpan.length }))
+      .sort((a, b) => b.start - a.start);
+
+    let out = content;
+    for (const span of spans) {
+      out = out.slice(0, span.start) + newName + out.slice(span.end);
+    }
+    return { changed: out !== content, content: out };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
-  return { changed: true, content: out };
 }
 
 function rustPubItems(root: AstNode): SymbolDef[] {
