@@ -1,12 +1,16 @@
 /**
  * AST-driven symbol detection and identifier rewriting.
  *
- * Uses Tree-sitter (web-tree-sitter + prebuilt WASM grammars) to walk
- * the parse tree and extract top-level definitions and identifier
- * occurrences. Replacement is also AST-aware: only `identifier` and
- * `type_identifier` nodes are touched, so renames don't accidentally
- * mangle string literals or comments.
+ * For TypeScript files: uses the TypeScript Compiler API (ts.createSourceFile)
+ * to walk the AST and extract top-level exported declarations and identifier
+ * occurrences. The TS compiler correctly understands exported declarations and
+ * skips string literals automatically (identifier nodes don't appear inside
+ * strings).
+ *
+ * For Rust files: uses Tree-sitter (web-tree-sitter + prebuilt WASM grammars)
+ * to walk the parse tree and extract pub items. The Rust path is unchanged.
  */
+import * as ts from 'typescript';
 import { detectLanguage, parseFile, type Language } from './parser';
 
 export type { Language };
@@ -43,16 +47,6 @@ interface AstNode {
   childForFieldName(name: string): AstNode | null;
 }
 
-const TS_EXPORTED_DECL: Record<string, SymbolKind | undefined> = {
-  function_declaration: 'function',
-  class_declaration: 'class',
-  interface_declaration: 'interface',
-  type_alias_declaration: 'type',
-  enum_declaration: 'enum',
-  lexical_declaration: 'const',
-  variable_declaration: 'const',
-};
-
 const RUST_DECL: Record<string, SymbolKind | undefined> = {
   function_item: 'function',
   struct_item: 'struct',
@@ -88,19 +82,96 @@ function isPubRust(node: AstNode): boolean {
   return vis !== undefined;
 }
 
-function tsExports(root: AstNode): SymbolDef[] {
+function hasExportModifier(node: ts.Node): boolean {
+  return (
+    ts.canHaveModifiers(node) &&
+    (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+  );
+}
+
+function extractSymbolsTs(content: string): SymbolDef[] {
+  const sourceFile = ts.createSourceFile('__sharp__.ts', content, ts.ScriptTarget.ESNext, true);
   const out: SymbolDef[] = [];
-  for (const top of root.children) {
-    if (top.type !== 'export_statement') continue;
-    // export_statement → declaration child or expression
-    for (const child of top.children) {
-      const kind = TS_EXPORTED_DECL[child.type];
-      if (!kind) continue;
-      const sym = symbolFromNode(child, kind);
-      if (sym) out.push(sym);
+
+  for (const stmt of sourceFile.statements) {
+    if (!hasExportModifier(stmt)) continue;
+
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      out.push({
+        name: stmt.name.text,
+        kind: 'function',
+        start: stmt.name.getStart(sourceFile, false),
+        end: stmt.name.getEnd(),
+      });
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      out.push({
+        name: stmt.name.text,
+        kind: 'class',
+        start: stmt.name.getStart(sourceFile, false),
+        end: stmt.name.getEnd(),
+      });
+    } else if (ts.isInterfaceDeclaration(stmt) && stmt.name) {
+      out.push({
+        name: stmt.name.text,
+        kind: 'interface',
+        start: stmt.name.getStart(sourceFile, false),
+        end: stmt.name.getEnd(),
+      });
+    } else if (ts.isTypeAliasDeclaration(stmt) && stmt.name) {
+      out.push({
+        name: stmt.name.text,
+        kind: 'type',
+        start: stmt.name.getStart(sourceFile, false),
+        end: stmt.name.getEnd(),
+      });
+    } else if (ts.isEnumDeclaration(stmt) && stmt.name) {
+      out.push({
+        name: stmt.name.text,
+        kind: 'enum',
+        start: stmt.name.getStart(sourceFile, false),
+        end: stmt.name.getEnd(),
+      });
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) {
+          out.push({
+            name: decl.name.text,
+            kind: 'const',
+            start: decl.name.getStart(sourceFile, false),
+            end: decl.name.getEnd(),
+          });
+        }
+      }
     }
   }
   return out;
+}
+
+function replaceIdentifierTs(
+  content: string,
+  oldName: string,
+  newName: string,
+): { changed: boolean; content: string } {
+  const sourceFile = ts.createSourceFile('__sharp__.ts', content, ts.ScriptTarget.ESNext, true);
+  const ranges: { start: number; end: number }[] = [];
+
+  function walk(node: ts.Node): void {
+    if (ts.isIdentifier(node) && node.text === oldName) {
+      ranges.push({ start: node.getStart(sourceFile, false), end: node.getEnd() });
+    }
+    ts.forEachChild(node, walk);
+  }
+  walk(sourceFile);
+
+  if (ranges.length === 0) return { changed: false, content };
+
+  // Apply replacements right-to-left to preserve offsets.
+  ranges.sort((a, b) => b.start - a.start);
+  let out = content;
+  for (const r of ranges) {
+    out = out.slice(0, r.start) + newName + out.slice(r.end);
+  }
+  return { changed: true, content: out };
 }
 
 function rustPubItems(root: AstNode): SymbolDef[] {
@@ -160,10 +231,9 @@ function rustPubItems(root: AstNode): SymbolDef[] {
 export async function extractSymbols(path: string, content: string): Promise<SymbolDef[]> {
   const language = detectLanguage(path);
   if (!language) return [];
+  if (language === 'ts') return extractSymbolsTs(content);
   const parsed = await parseFile(language, content);
-  return language === 'ts'
-    ? tsExports(parsed.root as unknown as AstNode)
-    : rustPubItems(parsed.root as unknown as AstNode);
+  return rustPubItems(parsed.root as unknown as AstNode);
 }
 
 export interface DetectedRename {
@@ -216,6 +286,7 @@ export async function replaceIdentifierAst(
 ): Promise<{ changed: boolean; content: string }> {
   const language = detectLanguage(path);
   if (!language) return { changed: false, content };
+  if (language === 'ts') return replaceIdentifierTs(content, oldName, newName);
   const parsed = await parseFile(language, content);
   const ranges: { start: number; end: number }[] = [];
   function walk(node: AstNode): void {
