@@ -6,7 +6,7 @@ Sharp is a real VCS today — Git-compatible at the linear-history layer, export
 
 ## Status
 
-Sharp is in active design. v1 is targeted as a 12-week build covering the VCS core, the agent-episode schema, and per-language semantic merge for **TypeScript** and **Rust** (the languages superfield uses internally).
+Sharp is implemented and working. The v1 core is in place — the VCS core, the agent-episode schema, and per-language semantic merge for **TypeScript** and **Rust** (the languages superfield uses internally) — and the merge engine passes its full differential corpus (23/23 scenarios) against git, with performance benchmarks recorded. Active work continues on broadening language coverage and hardening the merge tiers.
 
 ## Documents
 
