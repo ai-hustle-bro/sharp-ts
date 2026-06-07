@@ -100,6 +100,48 @@ Sharp's language-server-first architecture (§2.3 of the whitepaper, §6 of the 
 
 **Cross-language LSP federation.** When a TypeScript client calls a Rust library (via Wasm, FFI, or generated bindings), neither the TypeScript language service nor rust-analyzer sees the full picture. A rename on the Rust side that changes the exported symbol name requires updates in the TypeScript caller that neither LSP will automatically surface. This is a structural gap in the language-server model for polyglot repos. The v1 answer is to surface this as a Tier 3 dilemma when cross-language references are detected; a deeper solution (a cross-language reference oracle) is post-v1 research.
 
+## 11. Multi-Repo Workspace Federation
+
+Issue #1 asks whether Sharp should help with the workflow where an agent works in one combined
+workspace, then fans the result back out into multiple product repos with their own PRs and CI
+checks. The core open question is ownership: does this belong in Sharp, in the forge/workflow layer,
+or in a dedicated federation service that uses Sharp as an episode and merge substrate?
+
+The target shape has several constraints:
+
+- A single agent-facing workspace that can span many product repositories.
+- Product repositories remain authoritative, with normal PR review, branch protection, and CI.
+- Cross-repo edits must preserve ownership boundaries and produce readable per-product history.
+- Sync should be low-touch for agents, but explicit enough for humans to audit and retry.
+- Partial success has to be representable: one product PR may merge while another is blocked.
+
+An initial option scan suggests that existing tools cover adjacent pieces but not the whole workflow:
+
+- Virtual monorepos or synthetic workspaces are the strongest fit for the agent-facing surface.
+- Copybara-like sync is useful glue for projection and back-propagation, but not the product model.
+- Nx and Turborepo model task graphs well, not multi-forge PR fan-out.
+- Bazel and Pants add strong dependency boundaries, with significant migration overhead.
+- Jujutsu improves change-stack ergonomics, but does not provide the forge/CI orchestration story.
+- Sparse checkout, submodules, subtrees, and meta-repos are operationally insufficient on their own.
+
+The tentative boundary is that workspace federation is primarily a forge/workflow concern. Sharp
+should not become a continuous bidirectional Git sync system, but it can expose narrow primitives that
+make such a layer tractable:
+
+- Stable cross-repo episode identity, so one federated workspace run can be traced end to end.
+- Metadata linking a workspace episode to downstream product PRs, commits, and validation results.
+- Optional path or repository ownership metadata that callers can use before projection.
+- Merge status that distinguishes complete, partial, and blocked federated episodes.
+
+Under this split, the federation layer owns synthetic workspace materialization, path routing,
+per-repo branch creation, PR fan-out, CI aggregation, retry policy, and human-visible dashboards.
+Sharp owns durable episode records, semantic merge behavior, replayability, and the minimum metadata
+needed to let the federation layer explain what happened.
+
+The next useful research artifact is an episode lifecycle table: workspace episode -> per-repo
+projection -> product PR -> CI/review result -> merge/retry/rollback, including the exact fields that
+need to be recorded at each boundary.
+
 ## 9. Other Open Threads
 
 - **Closed-loop learning from deployment outcomes.** Originally proposed and then cut for being out of scope (it crosses into MLOps territory). If episode replay matures into a real eval methodology, this might re-enter scope as the obvious extension.
